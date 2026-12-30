@@ -1,0 +1,15 @@
+[package]
+name = "orchestre-orchestrator"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Kickoff crate for the Orchestre orchestrator. Toolchain check only."
+license = "MIT"
+
+[lib]
+name = "orchestre_orchestrator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orchestre-orchestrator"
+path = "src/main.rs"
