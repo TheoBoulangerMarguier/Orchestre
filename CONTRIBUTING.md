@@ -10,6 +10,7 @@ This repository uses GitHub Flow.
   - `feature/` for new work
   - `fix/` for bug fixes
   - `chore/` for maintenance, docs, and repository setup
+  - `cursor/` for agent-created branches
 
 ## Pull requests
 
