@@ -449,11 +449,8 @@ fn create_file(project: &Project, path: &str, new_text: &str) -> Result<ToolOutp
 
 fn apply_bytes(bytes: &[u8], old_text: &str, new_text: &str) -> Result<Vec<u8>, ToolError> {
     let decoded = decode(bytes).map_err(|_| ToolError::error("encoding", "invalid UTF-16"))?;
-    if decoded.encoding == Encoding::Bytes && !new_text.is_ascii() {
-        return Err(ToolError::error(
-            "encoding",
-            "non-ASCII new_text is refused for this file",
-        ));
+    if decoded.encoding == Encoding::Bytes {
+        return apply_byte_match(bytes, old_text, new_text);
     }
     let hay = decoded.text.replace("\r\n", "\n");
     let needle = old_text.replace("\r\n", "\n");
@@ -490,6 +487,86 @@ fn apply_bytes(bytes: &[u8], old_text: &str, new_text: &str) -> Result<Vec<u8>, 
         first_newline(bytes)
     };
     Ok(encode(&next, decoded.encoding, newline))
+}
+
+/// Match a non-UTF-8 file byte for byte. ASCII edits splice the original
+/// bytes, so a Windows-1252 byte is not rewritten as a replacement character.
+fn apply_byte_match(bytes: &[u8], old_text: &str, new_text: &str) -> Result<Vec<u8>, ToolError> {
+    if !new_text.is_ascii() || !old_text.is_ascii() {
+        return Err(ToolError::error(
+            "encoding",
+            "non-ASCII text is refused for this file",
+        ));
+    }
+    let (hay, map) = lf_bytes(bytes);
+    let needle = old_text.replace("\r\n", "\n").into_bytes();
+    let positions = find_all_bytes(&hay, &needle);
+    if positions.is_empty() {
+        return Err(ToolError::error("no_match", "old_text was not found"));
+    }
+    if positions.len() > 1 {
+        return Err(ToolError::error(
+            "ambiguous",
+            "the text matches more than once",
+        ));
+    }
+    let start = map[positions[0]];
+    let end = if positions[0] + needle.len() < map.len() {
+        map[positions[0] + needle.len()]
+    } else {
+        bytes.len()
+    };
+    let newline = if bytes[start..end].windows(2).any(|w| w == b"\r\n") {
+        "\r\n"
+    } else {
+        first_newline(bytes)
+    };
+    let replacement = if newline == "\r\n" {
+        new_text.replace('\n', "\r\n").into_bytes()
+    } else {
+        new_text.replace("\r\n", "\n").into_bytes()
+    };
+    let mut out = Vec::with_capacity(bytes.len() - (end - start) + replacement.len());
+    out.extend_from_slice(&bytes[..start]);
+    out.extend_from_slice(&replacement);
+    out.extend_from_slice(&bytes[end..]);
+    Ok(out)
+}
+
+/// Normalized bytes plus, for each normalized index, the original byte index.
+fn lf_bytes(bytes: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut hay = Vec::with_capacity(bytes.len());
+    let mut map = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        map.push(i);
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            hay.push(b'\n');
+            i += 2;
+        } else {
+            hay.push(bytes[i]);
+            i += 1;
+        }
+    }
+    map.push(bytes.len());
+    (hay, map)
+}
+
+fn find_all_bytes(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start + needle.len() <= hay.len() {
+        if &hay[start..start + needle.len()] == needle {
+            out.push(start);
+            start += 1;
+        } else {
+            start += 1;
+        }
+    }
+    out
 }
 
 fn find_all(hay: &str, needle: &str) -> Vec<usize> {
