@@ -183,6 +183,12 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                         match server.accept_timeout(Some(std::time::Duration::from_millis(200))) {
                             Ok(stream) => stream,
                             Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
+                            Err(err) if client_left(&err) => {
+                                // A probe or a client can connect and leave before accept finishes.
+                                server.disconnect();
+                                idle_since = std::time::Instant::now();
+                                continue;
+                            }
                             Err(err) => {
                                 eprintln!("named pipe accept failed ({err})");
                                 return 1;
@@ -220,13 +226,21 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
     protocol::serve_stdio(fake)
 }
 
+fn client_left(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED
+        Some(109 | 232 | 233)
+    )
+}
+
 /// Start `orchestre serve` in the background when the user pipe is not already up.
 fn ensure_daemon(fake: bool) -> i32 {
     let Some(pipe) = orchestre_win::pipe_name() else {
         eprintln!("named pipe not ready (this platform has no named pipe)");
         return 1;
     };
-    if pipe_is_up(&pipe) {
+    if orchestre_win::pipe_ready(&pipe) {
         eprintln!("protocol pipe {pipe}");
         return 0;
     }
@@ -260,7 +274,7 @@ fn ensure_daemon(fake: bool) -> i32 {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if pipe_is_up(&pipe) {
+        if orchestre_win::pipe_ready(&pipe) {
             eprintln!("protocol pipe {pipe}");
             return 0;
         }
@@ -268,19 +282,6 @@ fn ensure_daemon(fake: bool) -> i32 {
     }
     eprintln!("named pipe not ready (the daemon did not start)");
     1
-}
-
-fn pipe_is_up(pipe: &str) -> bool {
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe)
-    {
-        Ok(_) => true,
-        // The one pipe instance is already serving a client. The daemon is up.
-        Err(err) if err.raw_os_error() == Some(231) => true,
-        Err(_) => false,
-    }
 }
 
 fn run_once(

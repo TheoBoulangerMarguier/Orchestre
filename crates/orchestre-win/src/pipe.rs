@@ -17,6 +17,20 @@ pub fn pipe_name() -> Option<String> {
     }
 }
 
+/// True when the named pipe exists. This does not connect, so a probe cannot
+/// take the one client slot and then drop it before the daemon accepts.
+pub fn pipe_ready(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_pipe_ready(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// A connected pipe. Reads and writes are the protocol byte stream.
 pub struct PipeStream {
     #[cfg(windows)]
@@ -148,6 +162,24 @@ impl Drop for PipeServer {
             windows_sys::Win32::Foundation::CloseHandle(self.handle);
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_pipe_ready(name: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // A 1 ms wait returns at once when the server is listening. It does not connect.
+    let ready = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) };
+    if ready != 0 {
+        return true;
+    }
+    // ERROR_SEM_TIMEOUT: the pipe exists, and the one instance is already serving a client.
+    io::Error::last_os_error().raw_os_error() == Some(121)
 }
 
 /// Create the user pipe and keep it. Fails when the platform has no pipe.
