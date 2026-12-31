@@ -46,3 +46,7 @@ Additions to the spec:
 - `answer` is handled. The first answer wins. A later answer returns `already_decided`. An allowed git request then runs.
 - New durable events `git_status` (`summary`) and `git_finished` (`request_id`, `title`, `code`, `text`). Clients that do not know these types ignore them.
 - The protocol minor is 1. A 1.0 client can still connect. It will not send `git_action`.
+
+## MS5 (31 December 2026)
+
+No new command or event. `compacted` was already in 1.0. A session still does not write it, because the compaction lever stays off until it is measured.

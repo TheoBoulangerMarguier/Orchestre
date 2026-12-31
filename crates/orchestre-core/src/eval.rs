@@ -136,17 +136,64 @@ pub fn seed_tasks() -> &'static [SeedTask] {
 /// Run every seed task `passes` times with the fake provider.
 /// A live model is not called.
 pub fn run_fake_eval(root: &Path, passes: u32) -> Result<EvalReport, String> {
+    run_fake_eval_at(root, passes, None)
+}
+
+fn run_fake_eval_at(
+    root: &Path,
+    passes: u32,
+    context_tokens: Option<u64>,
+) -> Result<EvalReport, String> {
     let passes = passes.max(1);
     let mut report = EvalReport::default();
     for pass in 1..=passes {
         for task in seed_tasks() {
-            report.runs.push(run_one(root, task, pass)?);
+            report.runs.push(run_one(root, task, pass, context_tokens)?);
         }
     }
     Ok(report)
 }
 
-fn run_one(root: &Path, task: &SeedTask, pass: u32) -> Result<RunScore, String> {
+/// Budgets the sweep would compare. They are unmeasured starting points.
+pub fn context_budgets() -> &'static [u64] {
+    &[50_000, 100_000, 200_000]
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextSweep {
+    pub rows: Vec<(u64, EvalReport)>,
+}
+
+impl ContextSweep {
+    pub fn render(&self) -> String {
+        let mut out = String::from("context_tokens success_rate\n");
+        for (budget, report) in &self.rows {
+            out.push_str(&format!("{budget} {:.3}\n", report.success_rate()));
+        }
+        out.push_str(
+            "This sweep used the fake provider. It is not a measurement, and it does not change the session budget.\n\
+The live baseline is not recorded.\n",
+        );
+        out
+    }
+}
+
+/// Fake-provider sweep. The lever stays off: the default session budget is unchanged.
+pub fn run_context_sweep(root: &Path) -> Result<ContextSweep, String> {
+    let mut rows = Vec::new();
+    for budget in context_budgets() {
+        let dir = root.join(format!("budget-{budget}"));
+        rows.push((*budget, run_fake_eval_at(&dir, 1, Some(*budget))?));
+    }
+    Ok(ContextSweep { rows })
+}
+
+fn run_one(
+    root: &Path,
+    task: &SeedTask,
+    pass: u32,
+    context_tokens: Option<u64>,
+) -> Result<RunScore, String> {
     let dir = root.join(format!("{}-{pass}", task.id));
     let workspace = dir.join("workspace");
     let home = dir.join("home");
@@ -191,7 +238,10 @@ fn run_one(root: &Path, task: &SeedTask, pass: u32) -> Result<RunScore, String> 
             workspace: workspace.clone(),
             eval: true,
             trusted: false,
-            overrides: Overrides::default(),
+            overrides: Overrides {
+                context_tokens,
+                ..Overrides::default()
+            },
             secrets: Vec::new(),
         },
         Box::new(FakeProvider::new(replies)),

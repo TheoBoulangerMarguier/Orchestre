@@ -147,6 +147,22 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
     let mut pending_user: Vec<Value> = Vec::new();
     let mut reject_note: Option<String> = None;
     let mut requests = std::collections::HashMap::new();
+    // A compacted log is still a pure function of its events. The lever stays
+    // off, so a live session does not write this event.
+    let mut replaced_through = 0;
+    let mut compacted_summary: Option<String> = None;
+    for env in events {
+        if let Event::Compacted(compacted) = &env.event {
+            replaced_through = compacted.replaced_through_seq;
+            compacted_summary = Some(compacted.summary.clone());
+        }
+    }
+    if let Some(summary) = compacted_summary {
+        pending_user.push(json!({
+            "type": "text",
+            "text": format!("Compacted history:\n{summary}")
+        }));
+    }
 
     let flush_user = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
         if pending.is_empty() {
@@ -164,6 +180,9 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
     };
 
     for env in events {
+        if env.seq <= replaced_through || matches!(env.event, Event::Compacted(_)) {
+            continue;
+        }
         match &env.event {
             Event::UserMessage(msg) => {
                 if let Some(note) = reject_note.take() {

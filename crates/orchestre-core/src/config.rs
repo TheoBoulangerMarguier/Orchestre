@@ -14,6 +14,7 @@ pub struct Config {
     pub limits: Limits,
     pub refuse: Vec<String>,
     pub keep_days: u64,
+    pub levers: crate::levers::Levers,
 }
 
 impl Default for Config {
@@ -34,6 +35,7 @@ impl Default for Config {
             },
             refuse: Vec::new(),
             keep_days: 30,
+            levers: crate::levers::Levers::all_off(),
         }
     }
 }
@@ -52,6 +54,17 @@ struct FileConfig {
     limits: Option<LimitsFile>,
     files: Option<FilesFile>,
     logs: Option<LogsFile>,
+    levers: Option<LeversFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeversFile {
+    compaction: Option<bool>,
+    context_budget_sweep: Option<bool>,
+    symbol_map: Option<bool>,
+    effort_cascade: Option<bool>,
+    local_adapter: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -131,6 +144,21 @@ pub fn load_user(path: &Path) -> Result<Config, ConfigError> {
         && let Some(days) = logs.keep_days
     {
         config.keep_days = days;
+    }
+    if let Some(levers) = file.levers {
+        crate::levers::refuse_if_on("compaction", levers.compaction.unwrap_or(false))
+            .map_err(ConfigError::Message)?;
+        crate::levers::refuse_if_on(
+            "context_budget_sweep",
+            levers.context_budget_sweep.unwrap_or(false),
+        )
+        .map_err(ConfigError::Message)?;
+        crate::levers::refuse_if_on("symbol_map", levers.symbol_map.unwrap_or(false))
+            .map_err(ConfigError::Message)?;
+        crate::levers::refuse_if_on("effort_cascade", levers.effort_cascade.unwrap_or(false))
+            .map_err(ConfigError::Message)?;
+        crate::levers::refuse_if_on("local_adapter", levers.local_adapter.unwrap_or(false))
+            .map_err(ConfigError::Message)?;
     }
     if prices::builtin(&config.model).is_none() {
         return Err(ConfigError::Message(format!(

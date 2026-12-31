@@ -1,13 +1,17 @@
 //! Orchestre core: one agent loop whose request is a pure function of the session log.
 
 mod approval;
+mod cascade;
 mod classify;
 mod clock;
+mod compact;
 mod config;
 mod decode;
 mod eval;
 mod git;
 mod hash;
+mod levers;
+mod local;
 mod names;
 mod output;
 mod paths;
@@ -16,18 +20,26 @@ mod prompt;
 mod provider;
 mod redact;
 mod session;
+mod symbols;
 mod tools;
 
 pub mod runtime;
 
 pub use approval::{AnswerError, AskOutcome};
+pub use cascade::{cascade_efforts, should_escalate};
 pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
+pub use compact::{handoff_text, structured_summary};
 pub use config::{Config, ConfigError};
-pub use eval::{EvalReport, SeedTask, eval_root, run_fake_eval, seed_tasks};
+pub use eval::{
+    ContextSweep, EvalReport, SeedTask, context_budgets, eval_root, run_context_sweep,
+    run_fake_eval, seed_tasks,
+};
 pub use git::{
     GitOutput, GitRequest, local_program_overrides as git_program_overrides, summarize_porcelain,
 };
+pub use levers::{Levers, NAMES as LEVER_NAMES, refuse_if_on};
+pub use local::{LocalAdapter, local_failure_stops};
 pub use output::{filter_command_output, store_command_output, summarize_command_output};
 pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
 pub use provider::{
@@ -39,6 +51,7 @@ pub use runtime::{
     default_key_store, load_api_key,
 };
 pub use session::{LogError, SessionLog, delete_session, list_sessions, new_session_id};
+pub use symbols::symbol_map;
 
 pub fn provider_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     provider::new_cancel()
