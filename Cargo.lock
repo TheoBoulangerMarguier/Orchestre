@@ -521,6 +521,7 @@ dependencies = [
 name = "orchestre-win"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
  "windows-sys 0.61.2",
 ]

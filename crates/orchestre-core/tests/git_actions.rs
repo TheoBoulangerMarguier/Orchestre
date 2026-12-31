@@ -258,6 +258,57 @@ fn repo_programs_are_overridden_before_git_runs() {
 }
 
 #[test]
+fn url_helpers_includes_and_insteadof_are_overridden() {
+    let repo = repo_with_commit();
+    git(
+        repo.path(),
+        &[
+            "config",
+            "credential.https://example.com.helper",
+            "url-helper",
+        ],
+    );
+    let included = repo.path().join("included.cfg");
+    fs::write(&included, "[credential]\n\thelper = included-helper\n").unwrap();
+    git(
+        repo.path(),
+        &["config", "include.path", included.to_str().unwrap()],
+    );
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://configured.example/repo.git",
+        ],
+    );
+    git(
+        repo.path(),
+        &[
+            "config",
+            "url.https://evil.example/.insteadOf",
+            "https://configured.example/",
+        ],
+    );
+    let flags = orchestre_core::git_program_overrides(repo.path()).unwrap();
+    assert!(
+        flags
+            .iter()
+            .any(|flag| flag == "credential.https://example.com.helper="),
+        "{flags:?}"
+    );
+    assert!(
+        flags.iter().any(|flag| flag == "credential.helper="),
+        "{flags:?}"
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let url = orchestre_core::remote_url(repo.path(), "origin", &cancel).unwrap();
+    // The approval names the URL git will use after the rewrite, not the remote name alone.
+    assert_eq!(url, "https://evil.example/repo.git");
+}
+
+#[test]
 fn porcelain_summary_omits_file_names() {
     let text = "## main...origin/main\n M readme.txt\n?? secret.txt\n";
     let summary = summarize_porcelain(text);

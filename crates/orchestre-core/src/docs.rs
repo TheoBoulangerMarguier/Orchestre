@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::sha256_hex;
+use crate::paths::{is_link_or_unreadable, read_lockfile_text, read_project_text};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocItem {
@@ -124,7 +125,7 @@ pub fn pinned_version(workspace: &Path, krate: &str, requested: &str) -> Result<
 }
 
 fn locked_version(workspace: &Path, krate: &str) -> Result<String, String> {
-    let text = fs::read_to_string(workspace.join("Cargo.lock")).map_err(|e| e.to_string())?;
+    let text = read_lockfile_text(workspace).map_err(|e| e.message)?;
     let mut current = String::new();
     for line in text.lines() {
         let line = line.trim();
@@ -142,14 +143,22 @@ fn locked_version(workspace: &Path, krate: &str) -> Result<String, String> {
 fn index_key(workspace: &Path) -> Result<String, String> {
     let mut parts = Vec::new();
     parts.push(toolchain_id());
-    if let Ok(lock) = fs::read(workspace.join("Cargo.lock")) {
-        parts.push(sha256_hex(&lock));
+    if let Ok(lock) = read_lockfile_text(workspace) {
+        parts.push(sha256_hex(lock.as_bytes()));
     }
     let mut files = rust_files(workspace)?;
     files.sort();
     for file in files {
-        let bytes = fs::read(&file).map_err(|e| e.to_string())?;
-        parts.push(format!("{}:{}", file.display(), sha256_hex(&bytes)));
+        let rel = file
+            .strip_prefix(workspace)
+            .map_err(|_| "a docs path left the workspace".to_string())?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let text = read_project_text(workspace, &rel).map_err(|e| e.message)?;
+        parts.push(format!(
+            "{}:{}",
+            file.display(),
+            sha256_hex(text.as_bytes())
+        ));
     }
     Ok(sha256_hex(parts.join("\n").as_bytes()))
 }
@@ -162,7 +171,11 @@ fn collect(workspace: &Path) -> Result<Vec<DocItem>, String> {
     let (krate, version) = package_id(workspace);
     let mut items = Vec::new();
     for file in rust_files(workspace)? {
-        let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let rel = file
+            .strip_prefix(workspace)
+            .map_err(|_| "a docs path left the workspace".to_string())?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let text = read_project_text(workspace, &rel).map_err(|e| e.message)?;
         items.extend(parse_items(&text, &krate, &version));
     }
     items.sort_by(|a, b| a.id.cmp(&b.id));
@@ -170,7 +183,7 @@ fn collect(workspace: &Path) -> Result<Vec<DocItem>, String> {
 }
 
 fn package_id(workspace: &Path) -> (String, String) {
-    let text = fs::read_to_string(workspace.join("Cargo.toml")).unwrap_or_default();
+    let text = read_project_text(workspace, "Cargo.toml").unwrap_or_default();
     let mut name = "workspace".to_string();
     let mut version = "0.0.0".to_string();
     for line in text.lines() {
@@ -200,9 +213,14 @@ fn collect_rs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
         if name == "target" || name == ".git" {
             continue;
         }
-        if path.is_dir() {
+        // `is_dir` and `read_to_string` follow links. Skip a link instead of reading through it.
+        if is_link_or_unreadable(&path) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
             collect_rs(&path, files)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+        } else if meta.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
             files.push(path);
         }
     }

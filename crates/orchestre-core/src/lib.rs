@@ -18,7 +18,7 @@ mod local;
 mod mcp;
 mod names;
 mod output;
-mod paths;
+pub mod paths;
 mod prices;
 mod prompt;
 mod provider;
@@ -45,9 +45,10 @@ pub use eval::{
     run_fake_eval, seed_tasks,
 };
 pub use git::{
-    GitOutput, GitRequest, local_program_overrides as git_program_overrides, summarize_porcelain,
+    GitOutput, GitRequest, local_program_overrides as git_program_overrides, remote_url,
+    summarize_porcelain,
 };
-pub use launch::{load_registry, resolve_launch, start_app};
+pub use launch::{AppEntry, load_registry, resolve_launch, start_app};
 pub use levers::{Levers, NAMES as LEVER_NAMES, refuse_if_on};
 pub use local::{LocalAdapter, local_failure_stops};
 pub use mcp::{
@@ -67,7 +68,9 @@ pub use runtime::{
     Engine, EngineConfig, ExitKind, GitStep, HomesOverride, default_engine_homes,
     default_key_store, load_api_key,
 };
-pub use session::{LogError, SessionLog, delete_session, list_sessions, new_session_id};
+pub use session::{
+    LogError, SessionLog, delete_session, list_sessions, new_session_id, session_id_ok,
+};
 pub use symbols::symbol_map;
 pub use web::{address_blocked, fetch_url, helper_request, parse_fetch_url, search_fixture};
 
@@ -103,4 +106,8 @@ pub fn runtime_project(path: &std::path::Path) -> Result<(), String> {
     paths::Project::open(path, Vec::new())
         .map(|_| ())
         .map_err(|e| e.message)
+}
+
+pub fn open_project_for_test(path: &std::path::Path) -> paths::Project {
+    paths::Project::open(path, Vec::new()).expect("project")
 }

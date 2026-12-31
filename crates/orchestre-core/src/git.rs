@@ -146,16 +146,20 @@ pub fn run_request(
             vec!["commit".into(), "-m".into(), message.clone()]
         }
         GitRequest::Push { remote, branch } => {
-            vec!["push".into(), remote.clone(), branch.clone()]
+            // Use the URL the approval showed, not the remote name, so a rewrite
+            // cannot send the push somewhere the approval did not name.
+            let url = remote_url(repo, remote, cancel)?;
+            vec!["push".into(), url, branch.clone()]
         }
-        GitRequest::Fetch { remote } => vec!["fetch".into(), remote.clone()],
+        GitRequest::Fetch { remote } => {
+            let url = remote_url(repo, remote, cancel)?;
+            vec!["fetch".into(), url]
+        }
         // Fast-forward only, so a pull cannot open a merge the approval did not name.
-        GitRequest::Pull { remote, branch } => vec![
-            "pull".into(),
-            "--ff-only".into(),
-            remote.clone(),
-            branch.clone(),
-        ],
+        GitRequest::Pull { remote, branch } => {
+            let url = remote_url(repo, remote, cancel)?;
+            vec!["pull".into(), "--ff-only".into(), url, branch.clone()]
+        }
     };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     run_git(repo, &refs, cancel)
@@ -251,6 +255,7 @@ fn program_overrides(
                 "core.fsmonitor=false",
                 "config",
                 "--local",
+                "--includes",
                 "--list",
             ],
             cwd: repo,
@@ -270,9 +275,11 @@ fn program_overrides(
             continue;
         };
         let key = key.to_ascii_lowercase();
-        if key == "credential.helper" {
+        if key == "credential.helper"
+            || (key.starts_with("credential.") && key.ends_with(".helper"))
+        {
             flags.push("-c".into());
-            flags.push("credential.helper=".into());
+            flags.push(format!("{key}="));
         } else if key == "core.sshcommand" {
             flags.push("-c".into());
             flags.push("core.sshCommand=ssh".into());

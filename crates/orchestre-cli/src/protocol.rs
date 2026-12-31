@@ -5,13 +5,14 @@
 //! Closing a pipe client leaves the turn running so the next client can attach.
 
 use std::io::{BufRead, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use orchestre_core::{
     AnswerError, AskOutcome, Engine, EngineConfig, FakeProvider, FakeReply, GitRequest, Provider,
-    SystemClock, default_engine_homes, list_sessions, text_reply, trusted_folders,
+    SystemClock, default_engine_homes, list_sessions, save_trusted, text_reply, trusted_folders,
 };
 use orchestre_protocol::{
     ActionKind, Command, Envelope, ErrorCode, Event, GitOp, LiveEvent, MAX_FRAME_BYTES,
@@ -88,9 +89,8 @@ pub fn serve_client<R: BufRead, W: Write + Send + 'static>(
 
     loop {
         state.reclaim();
-        let mut line = String::new();
-        match input.read_line(&mut line) {
-            Ok(0) => {
+        let line = match read_frame(&mut input) {
+            Ok(None) => {
                 if cancel_on_disconnect {
                     state.cancel.store(true, Ordering::SeqCst);
                     if state.running.load(Ordering::SeqCst) {
@@ -102,9 +102,9 @@ pub fn serve_client<R: BufRead, W: Write + Send + 'static>(
                 }
                 break;
             }
-            Ok(_) => {}
+            Ok(Some(line)) => line,
             Err(_) => break,
-        }
+        };
         if line.len() > MAX_FRAME_BYTES {
             break;
         }
@@ -205,7 +205,12 @@ pub fn serve_client<R: BufRead, W: Write + Send + 'static>(
                 }
                 let path = std::path::PathBuf::from(&workspace);
                 let trusted = match trust {
-                    Some(value) => value,
+                    Some(value) => {
+                        if value {
+                            remember_trust(&path);
+                        }
+                        value
+                    }
                     None => {
                         let canon = std::fs::canonicalize(&path)
                             .unwrap_or(path.clone())
@@ -597,6 +602,16 @@ fn attach(out: &Arc<Mutex<impl Write>>, engine: &Engine, after_seq: u64, running
 }
 
 fn replay_from_disk(out: &Arc<Mutex<impl Write>>, session_id: &str, after_seq: u64, running: bool) {
+    if !orchestre_core::session_id_ok(session_id) {
+        write_live(
+            out,
+            LiveEvent::Error {
+                code: ErrorCode::UnknownSession,
+                message: "that session could not be read".into(),
+            },
+        );
+        return;
+    }
     let path = default_engine_homes()
         .sessions_dir()
         .join(session_id)
@@ -705,6 +720,51 @@ fn make_provider(fake: bool) -> Result<(Box<dyn Provider>, Vec<String>), String>
         )),
         Err(err) => Err(err),
     }
+}
+
+/// Read one frame and stop at the 8 MiB cap before the rest of the line is buffered.
+fn read_frame<R: BufRead>(input: &mut R) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            if buf.len() + pos + 1 > MAX_FRAME_BYTES {
+                return Err(std::io::Error::other("frame too long"));
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            input.consume(pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > MAX_FRAME_BYTES {
+            return Err(std::io::Error::other("frame too long"));
+        }
+        let take = available.len();
+        buf.extend_from_slice(available);
+        input.consume(take);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| std::io::Error::other("frame is not utf-8"))
+}
+
+fn remember_trust(workspace: &Path) {
+    let homes = default_engine_homes();
+    let canon = std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let mut trusted = trusted_folders(&homes.trusted_file());
+    if trusted.iter().any(|item| item == &canon) {
+        return;
+    }
+    trusted.push(canon);
+    let _ = save_trusted(&homes.trusted_file(), &trusted);
 }
 
 fn write_busy(out: &Arc<Mutex<impl Write>>) {

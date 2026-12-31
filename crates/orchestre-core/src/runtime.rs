@@ -22,8 +22,7 @@ use crate::hash::sha256_hex;
 use crate::launch::{load_registry, registry_path, resolve_launch, start_app};
 use crate::mcp::{
     ListedTool, McpClient, McpMode, McpServer, catalog_text, deferred_tool_schemas,
-    dispatch_tool_schemas, list_local_tools, load_servers, mode_for_model,
-    registry_path as mcp_registry_path, validate_arguments,
+    dispatch_tool_schemas, load_servers, registry_path as mcp_registry_path, validate_arguments,
 };
 use crate::paths::Project;
 use crate::prices;
@@ -201,12 +200,10 @@ impl Engine {
             None
         };
         let mcp_servers = load_servers(&mcp_registry_path(&cfg.homes.roaming))?;
-        let mcp_mode = mode_for_model(&config.model);
-        let mcp_tools = if mcp_mode == McpMode::Deferred && !mcp_servers.is_empty() {
-            list_local_tools(&mcp_servers, &cfg.workspace)?
-        } else {
-            Vec::new()
-        };
+        // Schemas are not listed here. Listing would start the server before approval,
+        // including in an untrusted folder and in eval. Names come from config only.
+        let mcp_mode = McpMode::Dispatch;
+        let mcp_tools = Vec::new();
         let catalog = catalog_text(&mcp_servers, mcp_mode);
         let extra = mcp_extra_tools(mcp_mode, &mcp_servers, &mcp_tools);
         let prefix = build_prefix_mcp(
@@ -322,7 +319,8 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let prefix = Prefix::from_blob(&prefix_bytes).map_err(|e| e.to_string())?;
         let mcp_servers = load_servers(&mcp_registry_path(&homes.roaming)).unwrap_or_default();
-        let mcp_mode = mode_for_model(&started.model);
+        // Resume must not start a server to rebuild schemas. Prior mcp_load results are restored below.
+        let mcp_mode = McpMode::Dispatch;
         let mcp_tools = tools_from_prefix(&prefix);
         let workspace = PathBuf::from(&started.workspace);
         let lock_name = workspace_lock_name(&workspace);
@@ -1759,13 +1757,13 @@ impl Engine {
         };
         Ok(PermissionAction {
             kind: ActionKind::Mcp,
-            title: format!("MCP {real}"),
+            title: format!("MCP {real} {arguments}"),
             program: self
                 .mcp_servers
                 .iter()
                 .find(|item| item.name == server)
                 .map(|item| item.command.to_string_lossy().into_owned()),
-            args: vec![real],
+            args: vec![real, arguments.to_string()],
             cwd: Some(self.project.root.to_string_lossy().into_owned()),
             url: None,
             warnings: vec![
@@ -2029,8 +2027,8 @@ fn workspace_lock_name(workspace: &Path) -> String {
 }
 
 fn read_instructions(workspace: &Path, cap: u64) -> Option<String> {
-    let path = workspace.join("AGENTS.md");
-    let text = std::fs::read_to_string(path).ok()?;
+    // A trusted folder still must not load instruction text through a link.
+    let text = crate::paths::read_project_text(workspace, "AGENTS.md").ok()?;
     if text.len() as u64 <= cap {
         Some(text)
     } else {

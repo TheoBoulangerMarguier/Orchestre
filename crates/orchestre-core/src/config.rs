@@ -202,9 +202,10 @@ pub fn apply_repo(config: &mut Config, workspace: &Path, trusted: bool) -> Optio
     if !path.exists() {
         return None;
     }
-    let text = match fs::read_to_string(&path) {
+    // Do not follow a link out of the trusted folder to apply refuse-list changes.
+    let text = match crate::paths::read_project_text(workspace, ".orchestre.toml") {
         Ok(text) => text,
-        Err(err) => return Some(format!("repo config ignored: {err}")),
+        Err(err) => return Some(format!("repo config ignored: {}", err.message)),
     };
     let file: RepoFile = match toml::from_str(&text) {
         Ok(file) => file,
