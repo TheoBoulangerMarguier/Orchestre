@@ -23,7 +23,9 @@ pub use approval::{AnswerError, AskOutcome};
 pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{Config, ConfigError};
-pub use git::{GitOutput, GitRequest, local_program_overrides as git_program_overrides};
+pub use git::{
+    GitOutput, GitRequest, local_program_overrides as git_program_overrides, summarize_porcelain,
+};
 pub use output::{filter_command_output, store_command_output, summarize_command_output};
 pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
 pub use provider::{

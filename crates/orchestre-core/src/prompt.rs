@@ -192,6 +192,9 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
             Event::PermissionRequest(request) => {
                 requests.insert(request.request_id.clone(), request.action.clone());
             }
+            Event::GitStatus(status) => {
+                pending_user.push(json!({"type": "text", "text": status.summary}));
+            }
             Event::PermissionDecision(decision) => {
                 if let Some(action) = requests.get(&decision.request_id) {
                     pending_user.push(json!({

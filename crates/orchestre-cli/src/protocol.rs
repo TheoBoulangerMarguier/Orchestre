@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use orchestre_core::{
-    Engine, EngineConfig, FakeProvider, FakeReply, Provider, SystemClock, default_engine_homes,
-    list_sessions, text_reply, trusted_folders,
+    AnswerError, AskOutcome, Engine, EngineConfig, FakeProvider, FakeReply, GitRequest, Provider,
+    SystemClock, default_engine_homes, list_sessions, text_reply, trusted_folders,
 };
 use orchestre_protocol::{
-    Command, Envelope, ErrorCode, Event, LiveEvent, MAX_FRAME_BYTES, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, ServerMessage, SessionInfo,
+    ActionKind, Command, Envelope, ErrorCode, Event, GitOp, LiveEvent, MAX_FRAME_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, ServerMessage, SessionInfo,
 };
 
 pub fn serve_stdio(fake: bool) -> i32 {
@@ -321,16 +321,144 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 let mut emit = |msg: ServerMessage| write_msg(&out, &msg);
                 let _ = current.raise_budget(limit, value, &mut emit);
             }
-            Command::Answer { .. } => write_live(
-                &out,
-                LiveEvent::Error {
-                    code: ErrorCode::AlreadyDecided,
-                    message: "no approval is waiting".into(),
-                },
-            ),
+            Command::Answer {
+                request_id,
+                decision,
+                scope,
+            } => {
+                reclaim(&mut engine, &running, &done_rx);
+                if running.load(Ordering::SeqCst) {
+                    write_busy(&out);
+                    continue;
+                }
+                let Some(current) = engine.as_mut() else {
+                    write_live(
+                        &out,
+                        LiveEvent::Error {
+                            code: ErrorCode::BadRequest,
+                            message: "no session is attached".into(),
+                        },
+                    );
+                    continue;
+                };
+                let mut emit = |msg: ServerMessage| write_msg(&out, &msg);
+                match current.answer_approval(&request_id, decision, scope, &mut emit) {
+                    Ok(AskOutcome::Allowed) => {
+                        let is_git = current.events().iter().any(|envelope| {
+                            matches!(
+                                &envelope.event,
+                                Event::PermissionRequest(request)
+                                    if request.request_id == request_id
+                                        && request.action.kind == ActionKind::Git
+                            )
+                        });
+                        if is_git
+                            && let Err(message) = current.finish_git_action(&request_id, &mut emit)
+                        {
+                            write_live(
+                                &out,
+                                LiveEvent::Error {
+                                    code: ErrorCode::Internal,
+                                    message,
+                                },
+                            );
+                        }
+                    }
+                    Ok(AskOutcome::Denied | AskOutcome::Waiting { .. }) => {}
+                    Err(AnswerError::AlreadyDecided) => write_live(
+                        &out,
+                        LiveEvent::Error {
+                            code: ErrorCode::AlreadyDecided,
+                            message: "that approval is already decided".into(),
+                        },
+                    ),
+                    Err(AnswerError::Unknown | AnswerError::ScopeRefused) => write_live(
+                        &out,
+                        LiveEvent::Error {
+                            code: ErrorCode::BadRequest,
+                            message: "no approval is waiting".into(),
+                        },
+                    ),
+                }
+            }
+            Command::GitAction {
+                op,
+                message,
+                remote,
+                branch,
+            } => {
+                reclaim(&mut engine, &running, &done_rx);
+                if running.load(Ordering::SeqCst) {
+                    write_busy(&out);
+                    continue;
+                }
+                let Some(current) = engine.as_mut() else {
+                    write_live(
+                        &out,
+                        LiveEvent::Error {
+                            code: ErrorCode::BadRequest,
+                            message: "no session is attached".into(),
+                        },
+                    );
+                    continue;
+                };
+                let request = match git_request(op, message, remote, branch) {
+                    Ok(request) => request,
+                    Err(message) => {
+                        write_live(
+                            &out,
+                            LiveEvent::Error {
+                                code: ErrorCode::BadRequest,
+                                message,
+                            },
+                        );
+                        continue;
+                    }
+                };
+                let mut emit = |msg: ServerMessage| write_msg(&out, &msg);
+                if let Err(message) = current.request_git_action("protocol-git", request, &mut emit)
+                {
+                    write_live(
+                        &out,
+                        LiveEvent::Error {
+                            code: ErrorCode::Internal,
+                            message,
+                        },
+                    );
+                }
+            }
         }
     }
     0
+}
+
+fn git_request(
+    op: GitOp,
+    message: Option<String>,
+    remote: Option<String>,
+    branch: Option<String>,
+) -> Result<GitRequest, String> {
+    match op {
+        GitOp::Commit => {
+            let message = message.unwrap_or_default();
+            if message.trim().is_empty() {
+                Err("commit message is empty".into())
+            } else {
+                Ok(GitRequest::Commit { message })
+            }
+        }
+        GitOp::Push => Ok(GitRequest::Push {
+            remote: remote.ok_or_else(|| "push needs a remote".to_string())?,
+            branch: branch.ok_or_else(|| "push needs a branch".to_string())?,
+        }),
+        GitOp::Fetch => Ok(GitRequest::Fetch {
+            remote: remote.ok_or_else(|| "fetch needs a remote".to_string())?,
+        }),
+        GitOp::Pull => Ok(GitRequest::Pull {
+            remote: remote.ok_or_else(|| "pull needs a remote".to_string())?,
+            branch: branch.ok_or_else(|| "pull needs a branch".to_string())?,
+        }),
+    }
 }
 
 fn reclaim(engine: &mut Option<Engine>, running: &AtomicBool, done_rx: &mpsc::Receiver<Engine>) {
