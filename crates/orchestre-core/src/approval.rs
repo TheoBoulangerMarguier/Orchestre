@@ -63,6 +63,10 @@ impl ApprovalBook {
         book
     }
 
+    pub fn has_open(&self) -> bool {
+        !self.open.is_empty()
+    }
+
     pub fn granted(&self, hash: &str) -> bool {
         self.grants.contains(hash)
     }

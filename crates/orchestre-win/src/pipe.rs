@@ -17,6 +17,20 @@ pub fn pipe_name() -> Option<String> {
     }
 }
 
+/// True when the named pipe exists. This does not connect, so a probe cannot
+/// take the one client slot and then drop it before the daemon accepts.
+pub fn pipe_ready(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_pipe_ready(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// A connected pipe. Reads and writes are the protocol byte stream.
 pub struct PipeStream {
     #[cfg(windows)]
@@ -104,12 +118,22 @@ pub struct PipeServer {
 impl PipeServer {
     /// Wait for the next client. Call [`PipeServer::disconnect`] after that client leaves.
     pub fn accept(&mut self) -> io::Result<PipeStream> {
+        self.accept_timeout(None)
+    }
+
+    /// Wait up to `timeout` for the next client. `None` waits until a client arrives.
+    /// A timeout leaves the server listening, so the next call can wait again.
+    pub fn accept_timeout(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<PipeStream> {
         #[cfg(windows)]
         {
-            windows_accept(self)
+            windows_accept(self, timeout)
         }
         #[cfg(not(windows))]
         {
+            let _ = timeout;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "named pipes are not available",
@@ -138,6 +162,24 @@ impl Drop for PipeServer {
             windows_sys::Win32::Foundation::CloseHandle(self.handle);
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_pipe_ready(name: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // A 1 ms wait returns at once when the server is listening. It does not connect.
+    let ready = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) };
+    if ready != 0 {
+        return true;
+    }
+    // ERROR_SEM_TIMEOUT: the pipe exists, and the one instance is already serving a client.
+    io::Error::last_os_error().raw_os_error() == Some(121)
 }
 
 /// Create the user pipe and keep it. Fails when the platform has no pipe.
@@ -273,24 +315,30 @@ fn windows_listen() -> io::Result<PipeServer> {
 }
 
 #[cfg(windows)]
-fn windows_accept(server: &mut PipeServer) -> io::Result<PipeStream> {
+fn windows_accept(
+    server: &mut PipeServer,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<PipeStream> {
     if server.connected {
         return Err(io::Error::other("pipe already has a client"));
     }
     // The pipe was created with FILE_FLAG_OVERLAPPED, so ConnectNamedPipe needs
     // an OVERLAPPED structure. A null pointer is the synchronous path.
-    windows_connect(server.handle)?;
+    windows_connect(server.handle, timeout)?;
     server.connected = true;
     // The stream gets its own handle so dropping the client does not close the server.
     windows_clone(server.handle)
 }
 
 #[cfg(windows)]
-fn windows_connect(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+fn windows_connect(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if event.is_null() {
@@ -310,12 +358,40 @@ fn windows_connect(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result
             Some(535) => Ok(()),
             // ERROR_IO_PENDING
             Some(997) => {
-                let mut done = 0u32;
-                let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) };
-                if ok == 0 {
-                    Err(io::Error::last_os_error())
+                let wait_ms = timeout
+                    .map(|duration| duration.as_millis().min(u32::MAX as u128) as u32)
+                    .unwrap_or(0xFFFF_FFFF);
+                let waited = unsafe { WaitForSingleObject(event, wait_ms) };
+                if waited == 0 {
+                    let mut done = 0u32;
+                    let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 0) };
+                    if ok == 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                } else if waited == 258 {
+                    // WAIT_TIMEOUT. Cancel so the next ConnectNamedPipe can start.
+                    // A client can still arrive between the timeout and the cancel.
+                    unsafe { CancelIoEx(handle, &overlapped) };
+                    let mut done = 0u32;
+                    let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) };
+                    if ok != 0 {
+                        Ok(())
+                    } else {
+                        let err = io::Error::last_os_error();
+                        // ERROR_OPERATION_ABORTED
+                        if err.raw_os_error() == Some(995) {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "no client connected",
+                            ))
+                        } else {
+                            Err(err)
+                        }
+                    }
                 } else {
-                    Ok(())
+                    Err(io::Error::last_os_error())
                 }
             }
             _ => Err(err),

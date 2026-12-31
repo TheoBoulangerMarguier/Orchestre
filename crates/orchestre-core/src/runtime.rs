@@ -315,6 +315,11 @@ impl Engine {
         Ok(engine)
     }
 
+    /// True when an approval is waiting for an answer. The daemon stays up for that.
+    pub fn approval_waiting(&self) -> bool {
+        self.approvals.has_open()
+    }
+
     pub fn session_id(&self) -> &str {
         &self.log.session_id
     }

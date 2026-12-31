@@ -71,6 +71,9 @@ enum Commands {
         /// Speak protocol frames on stdin and stdout.
         #[arg(long)]
         stdio: bool,
+        /// Start the named-pipe daemon in the background if it is not already running.
+        #[arg(long)]
+        ensure: bool,
         #[arg(long)]
         fake: bool,
     },
@@ -109,7 +112,11 @@ fn main() {
             passes,
             context_sweep,
         } => eval(fake, passes, context_sweep),
-        Commands::Serve { stdio, fake } => serve(stdio, fake),
+        Commands::Serve {
+            stdio,
+            ensure,
+            fake,
+        } => serve(stdio, ensure, fake),
     };
     std::process::exit(code);
 }
@@ -151,34 +158,59 @@ fn eval(fake: bool, passes: u32, context_sweep: bool) -> i32 {
     }
 }
 
-fn serve(stdio: bool, fake: bool) -> i32 {
+/// How long the daemon stays after the last client leaves. A reconnect in this window finds the same process.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a newly started daemon waits for its first client. `--ensure` returns before that client connects.
+const STARTUP: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
+    install_serve_log();
+    if ensure {
+        return ensure_daemon(fake);
+    }
     if !stdio {
         match orchestre_win::listen_pipe() {
             Ok(mut server) => {
-                eprintln!(
+                serve_note(&format!(
                     "protocol pipe {}",
                     orchestre_win::pipe_name().unwrap_or_default()
-                );
+                ));
                 let mut state = protocol::ServeState::new(fake);
+                let mut idle_since = std::time::Instant::now();
+                let mut saw_client = false;
                 loop {
-                    let stream = match server.accept() {
-                        Ok(stream) => stream,
-                        Err(err) => {
-                            eprintln!("named pipe accept failed ({err})");
-                            return 1;
-                        }
-                    };
+                    let grace = if saw_client { IDLE } else { STARTUP };
+                    if !state.busy() && idle_since.elapsed() >= grace {
+                        return 0;
+                    }
+                    let stream =
+                        match server.accept_timeout(Some(std::time::Duration::from_millis(200))) {
+                            Ok(stream) => stream,
+                            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
+                            Err(err) if client_left(&err) => {
+                                // A probe or a client can connect and leave before accept finishes.
+                                server.disconnect();
+                                idle_since = std::time::Instant::now();
+                                continue;
+                            }
+                            Err(err) => {
+                                serve_note(&format!("named pipe accept failed ({err})"));
+                                return 1;
+                            }
+                        };
                     match stream.try_clone() {
                         Ok(writer) => {
                             let reader = std::io::BufReader::new(stream);
                             let code = protocol::serve_client(reader, writer, &mut state, false);
                             server.disconnect();
+                            saw_client = true;
+                            idle_since = std::time::Instant::now();
                             if code != 0 {
                                 return code;
                             }
                         }
                         Err(err) => {
-                            eprintln!("named pipe not ready ({err})");
+                            serve_note(&format!("named pipe not ready ({err})"));
                             server.disconnect();
                             return 1;
                         }
@@ -189,14 +221,102 @@ fn serve(stdio: bool, fake: bool) -> i32 {
                 // A Windows pipe name means this platform has a pipe. A second
                 // daemon must not fall back to stdio and pretend it started.
                 if orchestre_win::pipe_name().is_some() {
-                    eprintln!("named pipe not ready ({err})");
+                    serve_note(&format!("named pipe not ready ({err})"));
                     return 1;
                 }
-                eprintln!("named pipe not ready ({err}); using stdio");
+                serve_note(&format!("named pipe not ready ({err}); using stdio"));
             }
         }
     }
     protocol::serve_stdio(fake)
+}
+
+/// Copy daemon stderr to `ORCHESTRE_SERVE_LOG` when that variable is set.
+/// The detached process has no console, so a failed start is otherwise silent.
+fn install_serve_log() {
+    let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG") else {
+        return;
+    };
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "panic: {info}");
+        }
+    }));
+}
+
+fn serve_note(message: &str) {
+    eprintln!("{message}");
+    let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn client_left(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED
+        Some(109 | 232 | 233)
+    )
+}
+
+/// Start `orchestre serve` in the background when the user pipe is not already up.
+fn ensure_daemon(fake: bool) -> i32 {
+    let Some(pipe) = orchestre_win::pipe_name() else {
+        eprintln!("named pipe not ready (this platform has no named pipe)");
+        return 1;
+    };
+    if orchestre_win::pipe_ready(&pipe) {
+        eprintln!("protocol pipe {pipe}");
+        return 0;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let mut args = vec!["serve"];
+    if fake || std::env::var_os("ORCHESTRE_FAKE").is_some() {
+        args.push("--fake");
+    }
+    // Do not use std::process::Command here. On Windows it lets the child inherit
+    // this process's stderr. That handle is often the pipe the caller is reading,
+    // so the caller waits until the daemon exits, and by then the pipe is gone.
+    match orchestre_win::spawn_detached(&exe, &args) {
+        Ok(pid) => eprintln!("daemon pid {pid}"),
+        Err(err) => {
+            eprintln!("could not start the daemon ({err})");
+            return 1;
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if orchestre_win::pipe_ready(&pipe) {
+            eprintln!("protocol pipe {pipe}");
+            return 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!("named pipe not ready (the daemon did not start)");
+    if let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG")
+        && let Ok(text) = std::fs::read_to_string(path)
+        && !text.is_empty()
+    {
+        eprint!("{text}");
+    }
+    1
 }
 
 fn run_once(
