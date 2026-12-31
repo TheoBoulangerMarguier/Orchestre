@@ -6,6 +6,7 @@
 mod creds;
 mod dirs;
 mod fs;
+pub mod job;
 mod lock;
 mod names;
 
@@ -17,6 +18,7 @@ pub use fs::{
     FileIdentity, OpenKind, Opened, PathError, identity, is_reparse_point, open_nofollow,
     open_readwrite_exclusive, path_is_within,
 };
+pub use job::{Job, JobError, ProcessProbe};
 pub use lock::{FileLock, LockError, try_lock_exclusive};
 pub use names::{is_reserved_device, name_has_forbidden_chars, name_trailing_dot_or_space};
 
