@@ -1,20 +1,29 @@
 # Orchestre orchestrator
 
-A headless Rust agent orchestrator for Windows. It runs the model loop, keeps the prompt small and cache-friendly, enforces budgets, and runs model-written commands only in a Windows sandbox. The GUI client lives in the `OrchestrUI` repository.
+A headless Rust agent orchestrator for Windows. It runs the model loop, keeps the prompt small and cache-friendly, and enforces budgets. The GUI client lives in the `OrchestrUI` repository.
 
-Under construction. The command-line client can start a session, keep an append-only log, and read or patch files inside a project folder. This build does not run model-written commands.
+This build does not run model-written commands. The model has no shell and no git tool. SP1 has not passed. This README does not claim that the network is off, or that the user profile has a read fence.
+
+Build on Windows:
+
+```text
+cargo build -p orchestre-cli
+```
+
+The program is `target\debug\orchestre.exe`. Then:
 
 ```text
 orchestre key set
-orchestre run "read hello.txt" --workspace .
-orchestre chat --workspace .
+orchestre run "read hello.txt" --workspace . --fake
+orchestre chat --workspace . --fake
 orchestre resume <session-id>
 orchestre sessions list
+orchestre serve
 orchestre serve --stdio
 orchestre serve --ensure
 ```
 
-Without a stored key the program stops and makes no network call. Tests use a fake provider (`--fake`) and never need a key.
+`--fake` uses the fake provider and never calls a paid API. Without `--fake` and without a stored key, the program stops and makes no network call. `orchestre key set` reads the key from a hidden prompt.
 
 A project folder may be a local Windows path, including the verbatim form `\\?\C:\...` that `canonicalize` returns. A UNC path such as `\\server\share` is refused.
 
