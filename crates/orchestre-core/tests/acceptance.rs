@@ -316,14 +316,20 @@ data: {\"type\":\"message_stop\"}\n\
 fn cancel_during_a_hang_ends_the_turn() {
     let home = tempfile::tempdir().unwrap();
     let ws = workspace();
-    let mut engine = start(
-        home.path(),
-        ws.path(),
-        FakeProvider::new(vec![FakeReply::HangUntilCancel]),
-    );
+    let provider = FakeProvider::new(vec![FakeReply::HangUntilCancel]);
+    // send_message clears cancel at the start of the turn. Cancelling on a timer
+    // can land before that clear, and the hang then waits forever.
+    let hanging = provider.hanging.clone();
+    let mut engine = start(home.path(), ws.path(), provider);
     let cancel = engine.cancel.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        let start = std::time::Instant::now();
+        while !hanging.load(Ordering::SeqCst) {
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         cancel.store(true, Ordering::SeqCst);
     });
     let kind = engine.send_message("wait", &mut |_| {}).unwrap();
