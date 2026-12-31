@@ -8,7 +8,8 @@ mod protocol;
 use clap::{Parser, Subcommand};
 use orchestre_core::{
     AnthropicProvider, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply, Provider,
-    SystemClock, default_engine_homes, default_key_store, load_api_key, text_reply,
+    SystemClock, default_engine_homes, default_key_store, eval_root, load_api_key, run_fake_eval,
+    text_reply,
 };
 use orchestre_protocol::{Overrides, ServerMessage};
 use orchestre_win::api_key_target;
@@ -53,6 +54,15 @@ enum Commands {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+    /// Run the seed task set and print the KPI table.
+    Eval {
+        /// Use the scripted fake provider. Never calls a paid API.
+        #[arg(long)]
+        fake: bool,
+        /// How many times to run each task. The baseline uses two.
+        #[arg(long, default_value_t = 2)]
+        passes: u32,
+    },
     /// Protocol 1.0 for the GUI. Named pipe when it can be created, otherwise stdio.
     Serve {
         /// Speak protocol frames on stdin and stdout.
@@ -91,9 +101,33 @@ fn main() {
         Commands::Resume { session_id, fake } => resume(&session_id, fake),
         Commands::Sessions { cmd } => sessions(cmd),
         Commands::Key { cmd } => key(cmd),
+        Commands::Eval { fake, passes } => eval(fake, passes),
         Commands::Serve { stdio, fake } => serve(stdio, fake),
     };
     std::process::exit(code);
+}
+
+fn eval(fake: bool, passes: u32) -> i32 {
+    if !fake && std::env::var_os("ORCHESTRE_FAKE").is_none() {
+        eprintln!(
+            "the live baseline is on hold until a recorded model run is allowed. Re-run with --fake."
+        );
+        return 2;
+    }
+    let root = eval_root();
+    match run_fake_eval(&root, passes) {
+        Ok(report) => {
+            print!("{}", report.render());
+            let failed = report.runs.iter().any(|run| !run.passed);
+            let _ = std::fs::remove_dir_all(&root);
+            if failed { 1 } else { 0 }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            let _ = std::fs::remove_dir_all(&root);
+            1
+        }
+    }
 }
 
 fn serve(stdio: bool, fake: bool) -> i32 {
