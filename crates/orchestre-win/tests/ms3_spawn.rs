@@ -28,6 +28,7 @@ fn child_does_not_see_a_parent_secret() {
                 args: &["-NoProfile", "-NonInteractive", "-Command", "-"],
                 cwd: &dir,
                 stdin: Some(script.as_bytes()),
+                extra_env: &[],
             },
             &cancel,
         )
@@ -41,6 +42,7 @@ fn child_does_not_see_a_parent_secret() {
                 ],
                 cwd: &dir,
                 stdin: None,
+                extra_env: &[],
             },
             &cancel,
         )
@@ -69,6 +71,7 @@ fn cancel_ends_a_sleeper() {
                 args: &["-n", "20", "127.0.0.1"],
                 cwd: &dir,
                 stdin: None,
+                extra_env: &[],
             },
             &cancel,
         )
@@ -79,6 +82,7 @@ fn cancel_ends_a_sleeper() {
                 args: &["20"],
                 cwd: &dir,
                 stdin: None,
+                extra_env: &[],
             },
             &cancel,
         )
