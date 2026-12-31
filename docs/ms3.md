@@ -6,4 +6,4 @@ No model-driven shell ships until SP1 passes or the user chooses a weaker promis
 
 The spawn path starts every child with a cleared environment and a short allowlist. Cancel ends the Job Object tree on Windows. That is process cleanup, not the two-account sandbox.
 
-Approvals are recorded in the session log. Each request is bound to a hash of the stripped action. The first answer wins. Eval mode denies every request and writes `by: eval`. Command classification is local and does not run a command. The model still has no shell tool.
+Approvals are recorded in the session log. Each request is bound to a hash of the stripped action. The first answer wins. Eval mode denies every request and writes `by: eval`. A later request with the same hash is denied again and is not asked. Each decision is appended to the prompt as a policy note. The tool list is not rewritten. Command classification is local and does not run a command. The model still has no shell tool.
