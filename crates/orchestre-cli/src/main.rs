@@ -158,9 +158,10 @@ fn eval(fake: bool, passes: u32, context_sweep: bool) -> i32 {
     }
 }
 
-/// How long the daemon waits for the first client, and how long it stays after the last client leaves.
-/// A reconnect during this window still finds the same process.
+/// How long the daemon stays after the last client leaves. A reconnect in this window finds the same process.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a newly started daemon waits for its first client. `--ensure` returns before that client connects.
+const STARTUP: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
     if ensure {
@@ -175,8 +176,10 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                 );
                 let mut state = protocol::ServeState::new(fake);
                 let mut idle_since = std::time::Instant::now();
+                let mut saw_client = false;
                 loop {
-                    if !state.busy() && idle_since.elapsed() >= IDLE {
+                    let grace = if saw_client { IDLE } else { STARTUP };
+                    if !state.busy() && idle_since.elapsed() >= grace {
                         return 0;
                     }
                     let stream =
@@ -199,6 +202,7 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                             let reader = std::io::BufReader::new(stream);
                             let code = protocol::serve_client(reader, writer, &mut state, false);
                             server.disconnect();
+                            saw_client = true;
                             idle_since = std::time::Instant::now();
                             if code != 0 {
                                 return code;
@@ -264,13 +268,27 @@ fn ensure_daemon(fake: bool) -> i32 {
     {
         use std::os::windows::process::CommandExt;
         // The daemon must outlive this starter. It is not a child the GUI waits on.
+        // Break away from a parent job when the system allows it, so the starter exiting does not take the daemon with it.
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        command.creation_flags(
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        );
     }
-    if let Err(err) = command.spawn() {
-        eprintln!("could not start the daemon ({err})");
-        return 1;
+    if command.spawn().is_err() {
+        // Some jobs refuse breakaway. Start again without that flag.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        if let Err(err) = command.spawn() {
+            eprintln!("could not start the daemon ({err})");
+            return 1;
+        }
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
