@@ -1,4 +1,4 @@
-//! Named-pipe endpoint for protocol 1.0.
+//! Named-pipe endpoint for the protocol.
 //!
 //! Windows creates `\\.\pipe\orchestre-<user SID>` with a DACL that allows only
 //! that user. Other platforms have no named pipe; the caller falls back to stdio.
@@ -23,8 +23,8 @@ pub struct PipeStream {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
-// The handle is only used for ReadFile, WriteFile and CloseHandle. Those calls
-// may run on two threads when each thread holds its own duplicated handle.
+// Each clone is a separate handle on an overlapped pipe, so one thread can
+// block in ReadFile while another thread writes the turn.
 #[cfg(windows)]
 unsafe impl Send for PipeStream {}
 
@@ -213,7 +213,7 @@ fn windows_listen() -> io::Result<PipeServer> {
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -247,10 +247,13 @@ fn windows_listen() -> io::Result<PipeServer> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // A synchronous handle serializes ReadFile and WriteFile on duplicated
+    // handles. The serve loop waits for cancel while the turn thread writes,
+    // so the pipe has to allow those two operations at once.
     let handle = unsafe {
         CreateNamedPipeW(
             name_w.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
@@ -271,21 +274,55 @@ fn windows_listen() -> io::Result<PipeServer> {
 
 #[cfg(windows)]
 fn windows_accept(server: &mut PipeServer) -> io::Result<PipeStream> {
-    use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
     if server.connected {
         return Err(io::Error::other("pipe already has a client"));
     }
-    let connected = unsafe { ConnectNamedPipe(server.handle, std::ptr::null_mut()) };
-    if connected == 0 {
-        let err = io::Error::last_os_error();
-        // ERROR_PIPE_CONNECTED means the client arrived before ConnectNamedPipe.
-        if err.raw_os_error() != Some(535) {
-            return Err(err);
-        }
-    }
+    // The pipe was created with FILE_FLAG_OVERLAPPED, so ConnectNamedPipe needs
+    // an OVERLAPPED structure. A null pointer is the synchronous path.
+    windows_connect(server.handle)?;
     server.connected = true;
     // The stream gets its own handle so dropping the client does not close the server.
     windows_clone(server.handle)
+}
+
+#[cfg(windows)]
+fn windows_connect(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut overlapped = OVERLAPPED {
+        hEvent: event,
+        ..OVERLAPPED::default()
+    };
+    let connected = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
+    let result = if connected != 0 {
+        Ok(())
+    } else {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            // The client arrived before ConnectNamedPipe.
+            Some(535) => Ok(()),
+            // ERROR_IO_PENDING
+            Some(997) => {
+                let mut done = 0u32;
+                let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) };
+                if ok == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(err),
+        }
+    };
+    unsafe { CloseHandle(event) };
+    result
 }
 
 #[cfg(windows)]
@@ -315,40 +352,139 @@ fn windows_read(
     handle: windows_sys::Win32::Foundation::HANDLE,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    let mut read = 0u32;
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::ReadFile(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(109) {
-            return Ok(0); // broken pipe
-        }
-        return Err(err);
+    if buf.is_empty() {
+        return Ok(0);
     }
-    Ok(read as usize)
+    match overlapped_transfer(handle, false, buf.as_mut_ptr(), buf.len() as u32) {
+        Ok(n) => Ok(n),
+        Err(err) if matches!(err.raw_os_error(), Some(109 | 233)) => Ok(0),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(windows)]
 fn windows_write(handle: windows_sys::Win32::Foundation::HANDLE, buf: &[u8]) -> io::Result<usize> {
-    let mut written = 0u32;
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::WriteFile(
-            handle,
-            buf.as_ptr(),
-            buf.len() as u32,
-            &mut written,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    overlapped_transfer(handle, true, buf.as_ptr() as *mut u8, buf.len() as u32)
+}
+
+#[cfg(windows)]
+fn overlapped_transfer(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    write: bool,
+    buf: *mut u8,
+    len: u32,
+) -> io::Result<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
         return Err(io::Error::last_os_error());
     }
-    Ok(written as usize)
+    let mut overlapped = OVERLAPPED {
+        hEvent: event,
+        ..OVERLAPPED::default()
+    };
+    // With an OVERLAPPED pointer the immediate byte count is unreliable.
+    // GetOverlappedResult is the count for both a completed call and a pending one.
+    let started = unsafe {
+        if write {
+            WriteFile(handle, buf, len, std::ptr::null_mut(), &mut overlapped)
+        } else {
+            ReadFile(handle, buf, len, std::ptr::null_mut(), &mut overlapped)
+        }
+    };
+    let result = if started != 0 {
+        overlapped_count(handle, &overlapped)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(997) {
+            overlapped_count(handle, &overlapped)
+        } else {
+            Err(err)
+        }
+    };
+    unsafe { CloseHandle(event) };
+    result
+}
+
+#[cfg(windows)]
+fn overlapped_count(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    overlapped: &windows_sys::Win32::System::IO::OVERLAPPED,
+) -> io::Result<usize> {
+    let mut done = 0u32;
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::GetOverlappedResult(handle, overlapped, &mut done, 1)
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(done as usize)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn write_proceeds_while_another_thread_is_blocked_in_read() {
+        let name = pipe_name().expect("pipe name");
+        let server = thread::spawn(serve_pipe);
+        let mut client = None;
+        for _ in 0..100 {
+            match OpenOptions::new().read(true).write(true).open(&name) {
+                Ok(file) => {
+                    client = Some(file);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let mut client = client.expect("client connected to the named pipe");
+        let reader = server.join().expect("serve thread").expect("serve pipe");
+        let mut writer = reader.try_clone().expect("clone the pipe");
+
+        let (read_tx, read_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = reader;
+            let mut buf = [0u8; 16];
+            let result = reader.read(&mut buf).map(|n| buf[..n].to_vec());
+            let _ = read_tx.send(result);
+        });
+        // The serve loop is blocked in read while the turn thread writes.
+        thread::sleep(Duration::from_millis(50));
+
+        let (write_tx, write_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = writer.write_all(b"turn\n");
+            let _ = write_tx.send(result);
+        });
+        write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("write stayed blocked behind the pending read")
+            .expect("pipe write");
+
+        let mut got = [0u8; 16];
+        let n = client.read(&mut got).expect("client read");
+        assert_eq!(&got[..n], b"turn\n");
+
+        client.write_all(b"cancel\n").expect("client write");
+        let received = read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked read did not finish")
+            .expect("pipe read");
+        assert_eq!(received, b"cancel\n");
+    }
 }
