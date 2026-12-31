@@ -146,6 +146,7 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_user: Vec<Value> = Vec::new();
     let mut reject_note: Option<String> = None;
+    let mut requests = std::collections::HashMap::new();
 
     let flush_user = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
         if pending.is_empty() {
@@ -188,6 +189,17 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
                     "is_error": !matches!(result.status, orchestre_protocol::ToolStatus::Ok),
                 }));
             }
+            Event::PermissionRequest(request) => {
+                requests.insert(request.request_id.clone(), request.action.clone());
+            }
+            Event::PermissionDecision(decision) => {
+                if let Some(action) = requests.get(&decision.request_id) {
+                    pending_user.push(json!({
+                        "type": "text",
+                        "text": policy_note(action, decision),
+                    }));
+                }
+            }
             Event::TurnRejected(rej) => {
                 let mut note = format!(
                     "The last turn was rejected. Restored files: {}.",
@@ -214,6 +226,38 @@ fn build_messages(events: &[Envelope]) -> Vec<Value> {
     }
     flush_user(&mut messages, &mut pending_user);
     messages
+}
+
+fn policy_note(
+    action: &orchestre_protocol::PermissionAction,
+    decision: &orchestre_protocol::PermissionDecision,
+) -> String {
+    let verb = match decision.decision {
+        orchestre_protocol::Decision::Allow => "allowed",
+        orchestre_protocol::Decision::Deny => "denied",
+    };
+    let scope = match decision.scope {
+        orchestre_protocol::Scope::Once => "once",
+        orchestre_protocol::Scope::Session => "for this session",
+    };
+    format!(
+        "Policy: {verb} {} \"{}\" {scope} ({}). The tool list is unchanged.",
+        kind_name(action.kind),
+        action.title,
+        decision.by
+    )
+}
+
+fn kind_name(kind: orchestre_protocol::ActionKind) -> &'static str {
+    match kind {
+        orchestre_protocol::ActionKind::Shell => "shell",
+        orchestre_protocol::ActionKind::NetworkShell => "network shell",
+        orchestre_protocol::ActionKind::Git => "git",
+        orchestre_protocol::ActionKind::WebSearch => "web search",
+        orchestre_protocol::ActionKind::WebFetch => "web fetch",
+        orchestre_protocol::ActionKind::LaunchApp => "app launch",
+        orchestre_protocol::ActionKind::Mcp => "mcp",
+    }
 }
 
 fn block_to_api(block: &ContentBlock) -> Value {
