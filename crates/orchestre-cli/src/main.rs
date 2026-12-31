@@ -7,10 +7,11 @@ mod protocol;
 
 use clap::{Parser, Subcommand};
 use orchestre_core::{
-    AnthropicProvider, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply, Provider,
-    SystemClock, default_engine_homes, default_key_store, load_api_key, text_reply,
+    AnthropicProvider, AskOutcome, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply,
+    GitRequest, GitStep, Provider, SystemClock, default_engine_homes, default_key_store,
+    load_api_key, text_reply,
 };
-use orchestre_protocol::{Overrides, ServerMessage};
+use orchestre_protocol::{Decision, Overrides, Scope, ServerMessage};
 use orchestre_win::api_key_target;
 
 #[derive(Parser)]
@@ -251,6 +252,22 @@ fn chat(workspace: Option<PathBuf>, fake: bool) -> i32 {
                     .raise_budget(limit, value, &mut emit)
                     .map(|_| ExitKind::Done)
             }
+            other if other.starts_with("/git ") => match parse_git(other) {
+                Ok(request) => run_chat_git(&mut engine, request, &mut emit),
+                Err(err) => {
+                    eprintln!("{err}");
+                    continue;
+                }
+            },
+            other if other.starts_with("/allow ") || other.starts_with("/deny ") => {
+                match answer_chat(&mut engine, other, &mut emit) {
+                    Ok(kind) => Ok(kind),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        continue;
+                    }
+                }
+            }
             text => engine.send_message(text, &mut emit),
         };
         match result {
@@ -404,20 +421,116 @@ fn trust_folder(workspace: &PathBuf, eval: bool) -> bool {
     yes
 }
 
+fn parse_git(line: &str) -> Result<GitRequest, String> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["/git", "commit", rest @ ..] if !rest.is_empty() => Ok(GitRequest::Commit {
+            message: rest.join(" "),
+        }),
+        ["/git", "push", remote, branch] => Ok(GitRequest::Push {
+            remote: (*remote).to_string(),
+            branch: (*branch).to_string(),
+        }),
+        ["/git", "fetch", remote] => Ok(GitRequest::Fetch {
+            remote: (*remote).to_string(),
+        }),
+        ["/git", "pull", remote, branch] => Ok(GitRequest::Pull {
+            remote: (*remote).to_string(),
+            branch: (*branch).to_string(),
+        }),
+        _ => Err(
+            "usage: /git commit <message> | /git push <remote> <branch> | /git fetch <remote> | /git pull <remote> <branch>"
+                .into(),
+        ),
+    }
+}
+
+fn run_chat_git(
+    engine: &mut Engine,
+    request: GitRequest,
+    emit: &mut dyn FnMut(ServerMessage),
+) -> Result<ExitKind, String> {
+    match engine.request_git_action("chat-git", request, emit)? {
+        GitStep::Waiting { request_id } => {
+            eprintln!("approval {request_id}: /allow {request_id} or /deny {request_id}");
+            Ok(ExitKind::Done)
+        }
+        GitStep::Denied => {
+            eprintln!("git action denied");
+            Ok(ExitKind::Done)
+        }
+        GitStep::Ran(output) => {
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(if output.code == Some(0) {
+                ExitKind::Done
+            } else {
+                ExitKind::Other
+            })
+        }
+    }
+}
+
+fn answer_chat(
+    engine: &mut Engine,
+    line: &str,
+    emit: &mut dyn FnMut(ServerMessage),
+) -> Result<ExitKind, String> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let (decision, request_id, scope) = match parts.as_slice() {
+        ["/allow", id] => (Decision::Allow, *id, Scope::Once),
+        ["/allow", id, "session"] => (Decision::Allow, *id, Scope::Session),
+        ["/deny", id] => (Decision::Deny, *id, Scope::Once),
+        _ => return Err("usage: /allow <request_id> [session] | /deny <request_id>".into()),
+    };
+    match engine
+        .answer_approval(request_id, decision, scope, emit)
+        .map_err(|err| format!("{err:?}"))?
+    {
+        AskOutcome::Denied => {
+            eprintln!("denied");
+            Ok(ExitKind::Done)
+        }
+        AskOutcome::Allowed => {
+            let output = engine.finish_git_action(request_id, emit)?;
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(if output.code == Some(0) {
+                ExitKind::Done
+            } else {
+                ExitKind::Other
+            })
+        }
+        AskOutcome::Waiting { .. } => Ok(ExitKind::Done),
+    }
+}
+
 fn printer() -> impl FnMut(ServerMessage) {
     |msg| match msg {
         ServerMessage::Live(orchestre_protocol::LiveEvent::TextDelta { text, .. }) => {
             print!("{text}");
             let _ = io::stdout().flush();
         }
-        ServerMessage::Durable(env) => {
-            if let orchestre_protocol::Event::TurnEnded(end) = &env.event {
+        ServerMessage::Durable(env) => match &env.event {
+            orchestre_protocol::Event::TurnEnded(end) => {
                 println!();
                 if let Some(detail) = &end.detail {
                     eprintln!("{detail}");
                 }
             }
-        }
+            orchestre_protocol::Event::PermissionRequest(request) => {
+                eprintln!("approval {} {}", request.request_id, request.action.title);
+            }
+            _ => {}
+        },
         _ => {}
     }
 }

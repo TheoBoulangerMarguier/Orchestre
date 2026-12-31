@@ -483,6 +483,7 @@ dependencies = [
  "orchestre-protocol",
  "orchestre-win",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
