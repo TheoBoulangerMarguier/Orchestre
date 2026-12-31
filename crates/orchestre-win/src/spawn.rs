@@ -50,6 +50,13 @@ pub fn child_env() -> Vec<(String, String)> {
             r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0",
         );
         push_env(&mut env, "PATHEXT", ".COM;.EXE;.BAT;.CMD");
+        push_env(&mut env, "ComSpec", r"C:\Windows\System32\cmd.exe");
+        // PowerShell 5.1 stalls when its module path is missing from a cleared environment.
+        push_env(
+            &mut env,
+            "PSModulePath",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+        );
         let temp = std::env::temp_dir();
         push_env(&mut env, "TEMP", &temp.to_string_lossy());
         push_env(&mut env, "TMP", &temp.to_string_lossy());
@@ -97,49 +104,65 @@ pub fn run_child(req: &SpawnRequest<'_>, cancel: &AtomicBool) -> Result<SpawnOut
     // Assign after start. A child that races a grandchild before this call is a
     // known gap until the suspended CreateProcess path is the only starter.
     let _ = job.assign_pid(child.id());
-    if let Some(bytes) = req.stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes)?;
+    // Write stdin off the wait loop and close it. A child that never reads must
+    // not block cancel, and PowerShell `-Command -` waits until stdin ends.
+    let stdin_bytes = req.stdin.map(|bytes| bytes.to_vec());
+    let stdin_pipe = child.stdin.take();
+    let stdin_thread = std::thread::spawn(move || {
+        if let (Some(mut stdin), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+            let _ = stdin.write_all(&bytes);
         }
-    } else {
-        drop(child.stdin.take());
-    }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    });
+    // Drain the pipes while the child runs. Waiting first can fill a pipe and stall the child.
+    let stdout_thread = child.stdout.take().map(read_pipe);
+    let stderr_thread = child.stderr.take().map(read_pipe);
     let started = Instant::now();
-    loop {
+    let finished = loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = job.terminate();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SpawnError::Cancelled);
+            break Err(SpawnError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            if let Some(pipe) = stdout.as_mut() {
-                let _ = pipe.read_to_end(&mut out);
-            }
-            if let Some(pipe) = stderr.as_mut() {
-                let _ = pipe.read_to_end(&mut err);
-            }
-            return Ok(SpawnOutput {
-                code: status.code(),
-                stdout: out,
-                stderr: err,
-            });
+            break Ok(status.code());
         }
         if started.elapsed() > Duration::from_secs(30) {
             let _ = job.terminate();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SpawnError::Io(std::io::Error::new(
+            break Err(SpawnError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "child ran longer than 30 seconds",
             )));
         }
         std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = stdin_thread.join();
+    let stdout = join_pipe(stdout_thread);
+    let stderr = join_pipe(stderr_thread);
+    match finished {
+        Ok(code) => Ok(SpawnOutput {
+            code,
+            stdout,
+            stderr,
+        }),
+        Err(err) => Err(err),
     }
+}
+
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn join_pipe(thread: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]

@@ -64,8 +64,9 @@ fn cancel_ends_a_sleeper() {
     let err = if cfg!(windows) {
         run_child(
             &SpawnRequest {
-                program: &PathBuf::from(r"C:\Windows\System32\cmd.exe"),
-                args: &["/c", "timeout", "/t", "20", "/nobreak"],
+                // timeout exits at once when stdin is redirected. ping does not.
+                program: &PathBuf::from(r"C:\Windows\System32\ping.exe"),
+                args: &["-n", "20", "127.0.0.1"],
                 cwd: &dir,
                 stdin: None,
             },
