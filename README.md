@@ -2,7 +2,7 @@
 
 A headless Rust agent orchestrator for Windows. It runs the model loop, keeps the prompt small and cache-friendly, and enforces budgets. The GUI client lives in the `OrchestrUI` repository.
 
-The model can run a command after approval. The approval shows the exact command. A write that leaves the project is refused. The command runs as the current user. This is not a Windows sandbox. The model has no git tool. SP1 has not passed. This README does not claim that the network is off, or that the user profile has a read fence.
+The model can run a command after approval. The approval shows the exact command. Named paths are checked before the command starts. A path the check does not see is not confined. The command runs as the current user. This is not a Windows sandbox. The model has no git tool. SP1 has not passed. This README does not claim that the network is off, or that the user profile has a read fence.
 
 Build on Windows:
 

@@ -1,9 +1,9 @@
 //! Model command tool. Each command waits for approval, then runs on the spawn path.
 //!
 //! The command runs as the current user. This is not the SP1 sandbox: it does
-//! not switch accounts, block the network, or fence reads. Before the command
-//! starts, every path it names is checked with the same rules as the file tools.
-//! A write that leaves the project, including through a link, is refused.
+//! not switch accounts, block the network, or fence reads. Named paths are
+//! checked before the command starts, with the same rules as the file tools.
+//! A path the check does not see is not confined by an operating-system fence.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
