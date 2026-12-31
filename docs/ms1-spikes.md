@@ -10,7 +10,7 @@ Decision: MS2 proceeds with the fake provider. The 80% cache-read share stays on
 
 ## SP3 — shell, files, process tree
 
-**Pass**, with these choices:
+**Pass.** Windows CI on `windows-latest` (run 52960826478, head `e7cb72f`) passed the spike tests. The choices:
 
 - Product shell: Windows PowerShell 5.1, always present. The script is written to stdin. Model text is not passed as a `cmd.exe` argument.
 - UTF-8: the shell sets `[Console]::OutputEncoding` to UTF-8 before it writes. Git bash already printed `café` in the earlier probe; `pwsh` is not required.
@@ -20,7 +20,7 @@ Decision: MS2 proceeds with the fake provider. The 80% cache-read share stays on
 
 ## SP1 — sandbox accounts
 
-**Not passed.** The full promise needs two local accounts, a firewall rule, and a read fence. Creating those on the user's PC needs a separate approval. On `windows-latest` the spike records whether the runner can create a throwaway local account and whether that account is a standard user. That is not the two-account sandbox.
+**Not passed.** The full promise needs two local accounts, a firewall rule, and a read fence. Creating those on the user's PC needs a separate approval. On `windows-latest` the spike records whether the runner can create a throwaway local account. The same Windows CI run executed that probe. That is not the two-account sandbox.
 
 Decision: no model-driven shell ships until SP1 either passes or the user chooses a weaker promise. MS3 may build the spawn path and approvals, but it must not claim network-off or a profile read fence until SP1 passes.
 
