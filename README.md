@@ -14,4 +14,6 @@ orchestre sessions list
 
 Without a stored key the program stops and makes no network call. Tests use a fake provider (`--fake`) and never need a key.
 
+A project folder may be a local Windows path, including the verbatim form `\\?\C:\...` that `canonicalize` returns. A UNC path such as `\\server\share` is refused.
+
 See `docs/protocol-changes.md` for the client protocol and `AGENTS.md` for the check commands.
