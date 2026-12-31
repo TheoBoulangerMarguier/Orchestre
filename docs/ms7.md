@@ -6,7 +6,7 @@ Every `web_search`, `web_fetch`, and `launch_app` call asks for approval. The pr
 
 Fetch is `http` or `https` GET only. It sends no cookies and no auth. The name is resolved, loopback, private, link-local, and special addresses are refused, the connection uses the checked IP, and every redirect is checked again. The model sees a title, the URL, and a short extract. The page is stored in the session. Page text is data.
 
-On Windows the fetch helper runs in an AppContainer with only the `internetClient` capability. If that start fails, the fetch fails. The helper is not started unconfined. This is not a claim that SP1 passed, that the network is off, or that the user profile has a read fence.
+On Windows the fetch helper runs in an AppContainer with only the `internetClient` capability. The launch environment includes `LOCALAPPDATA`, because Windows resolves the AppContainer profile from that variable. If that start fails, the fetch fails. The helper is not started unconfined. This is not a claim that SP1 passed, that the network is off, or that the user profile has a read fence.
 
 Search uses a fixture backend. No live search backend is called. A backend that needs a key or money stays on hold.
 

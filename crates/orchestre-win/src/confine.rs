@@ -200,7 +200,30 @@ fn windows_run(exe: &Path, request: &str) -> io::Result<String> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let mut env = windows_env();
+    let mut env = match windows_env() {
+        Ok(env) => env,
+        Err(err) => {
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+                CloseHandle(stdin_read);
+                CloseHandle(stdin_write);
+                CloseHandle(stdout_read);
+                CloseHandle(stdout_write);
+                FreeSid(cap_sid);
+                FreeSid(sid);
+            }
+            return Err(err);
+        }
+    };
+    // The helper's directory was granted read and execute. The caller's working
+    // directory may be one the AppContainer cannot enter.
+    let cwd_w: Vec<u16> = exe
+        .parent()
+        .unwrap_or(exe)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let mut info = PROCESS_INFORMATION::default();
     let created = unsafe {
         CreateProcessW(
@@ -211,11 +234,13 @@ fn windows_run(exe: &Path, request: &str) -> io::Result<String> {
             1,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             env.as_mut_ptr() as *mut _,
-            std::ptr::null(),
+            cwd_w.as_ptr(),
             &startup.StartupInfo,
             &mut info,
         )
     };
+    // Read the error before any cleanup call can replace it.
+    let create_error = io::Error::last_os_error();
     unsafe {
         DeleteProcThreadAttributeList(attr_list);
         CloseHandle(stdin_read);
@@ -230,8 +255,7 @@ fn windows_run(exe: &Path, request: &str) -> io::Result<String> {
         }
         // Fail closed. An unconfined helper is not a substitute.
         return Err(io::Error::other(format!(
-            "the fetch helper could not be confined: {}",
-            io::Error::last_os_error()
+            "the fetch helper could not be confined: {create_error}"
         )));
     }
 
@@ -406,8 +430,27 @@ fn grant_read_execute(path: &Path, sid: windows_sys::Win32::Security::PSID) -> i
 }
 
 #[cfg(windows)]
-fn windows_env() -> Vec<u16> {
+fn windows_env() -> io::Result<Vec<u16>> {
+    // CreateProcess resolves an AppContainer profile under LOCALAPPDATA.
+    // Without that variable the call fails with error 203 and names nothing.
+    let local = std::env::var("LOCALAPPDATA").map_err(|_| {
+        io::Error::other("the fetch helper could not be confined: LOCALAPPDATA is missing")
+    })?;
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let block = format!("SystemRoot={root}\0windir={root}\0\0");
-    block.encode_utf16().collect()
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let mut pairs = [
+        format!("LOCALAPPDATA={local}"),
+        "PATH=C:\\Windows\\System32;C:\\Windows".into(),
+        format!("SystemDrive={drive}"),
+        format!("SystemRoot={root}"),
+        format!("windir={root}"),
+    ];
+    pairs.sort_by_key(|pair| pair.to_ascii_lowercase());
+    let mut block = String::new();
+    for pair in pairs {
+        block.push_str(&pair);
+        block.push('\0');
+    }
+    block.push('\0');
+    Ok(block.encode_utf16().collect())
 }
