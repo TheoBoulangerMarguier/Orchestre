@@ -5,6 +5,7 @@ mod classify;
 mod clock;
 mod config;
 mod decode;
+mod eval;
 mod git;
 mod hash;
 mod names;
@@ -23,6 +24,7 @@ pub use approval::{AnswerError, AskOutcome};
 pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{Config, ConfigError};
+pub use eval::{EvalReport, SeedTask, eval_root, run_fake_eval, seed_tasks};
 pub use git::{
     GitOutput, GitRequest, local_program_overrides as git_program_overrides, summarize_porcelain,
 };
