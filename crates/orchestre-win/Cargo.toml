@@ -1,0 +1,13 @@
+[package]
+name = "orchestre-win"
+description = "Windows path, credential and lock helpers, with a Linux stand-in for tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

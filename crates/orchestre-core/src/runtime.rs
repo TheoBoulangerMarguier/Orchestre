@@ -1,0 +1,1165 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use orchestre_protocol::{
+    BudgetRaised, ContentBlock, Envelope, Event, FileChange, LimitKind, LiveEvent, ModelFailed,
+    ModelRequest, ModelResponse, Overrides, ServerMessage, SessionResumed, SessionStarted, Status,
+    ToolResult, ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage,
+    UsageSnapshot, UserMessage,
+};
+use orchestre_win::{CredentialStore, Homes, default_homes, default_store, try_lock_exclusive};
+
+use crate::clock::Clock;
+use crate::config::{self, Config};
+use crate::hash::sha256_hex;
+use crate::paths::Project;
+use crate::prices;
+use crate::prompt::{Prefix, build_prefix, build_request, request_bytes};
+use crate::provider::{
+    API_VERSION, CallFailure, Provider, Retry, StreamOk, Wait, retry_decision, wait_for,
+};
+use crate::session::{SessionLog, new_session_id, retain_sessions};
+use crate::tools::{commit_patch, run_tool, unified_diff};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    Done,
+    Usage,
+    Limit,
+    Provider,
+    Cancelled,
+    Other,
+}
+
+impl ExitKind {
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Done => 0,
+            Self::Other => 1,
+            Self::Usage => 2,
+            Self::Limit => 3,
+            Self::Provider => 4,
+            Self::Cancelled => 5,
+        }
+    }
+}
+
+pub struct HomesOverride {
+    pub homes: Homes,
+}
+
+type Restore = (Vec<String>, Vec<orchestre_protocol::KeptFile>, Vec<String>);
+
+pub struct EngineConfig {
+    pub homes: Homes,
+    pub workspace: PathBuf,
+    pub eval: bool,
+    pub trusted: bool,
+    pub overrides: Overrides,
+    pub secrets: Vec<String>,
+}
+
+pub struct Engine {
+    pub homes: Homes,
+    pub config: Config,
+    pub log: SessionLog,
+    pub project: Project,
+    pub prefix: Prefix,
+    pub provider: Box<dyn Provider>,
+    pub clock: Box<dyn Clock>,
+    pub cancel: Arc<AtomicBool>,
+    pub secrets: Vec<String>,
+    pub eval: bool,
+    pub trusted: bool,
+    pub model: String,
+    pub effort: String,
+    pub max_tokens: u64,
+    pub price: orchestre_protocol::Price,
+    turn: u32,
+    spent: f64,
+    model_turns: u64,
+    tool_calls: u64,
+    first_usage: bool,
+    cache_read_after_first: u64,
+    input_after_first: u64,
+    last_input_total: u64,
+    wall_started: Option<Instant>,
+    invalid_in_a_row: u32,
+    last_fail: Option<(String, String)>,
+    last_ok: Option<(String, String, String)>,
+    ok_repeat: u32,
+    patch_fails: std::collections::HashMap<String, u32>,
+    running: bool,
+    _workspace_lock: orchestre_win::FileLock,
+}
+
+impl Engine {
+    pub fn start(
+        cfg: EngineConfig,
+        provider: Box<dyn Provider>,
+        clock: Box<dyn Clock>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(cfg.homes.sessions_dir()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(cfg.homes.locks_dir()).map_err(|e| e.to_string())?;
+        let mut config = config::load_user(&cfg.homes.config_file()).map_err(|e| e.to_string())?;
+        if let Some(model) = &cfg.overrides.model {
+            config.model = model.clone();
+        }
+        if let Some(effort) = &cfg.overrides.effort {
+            config.effort = effort.clone();
+        }
+        if let Some(usd) = cfg.overrides.budget_usd {
+            config.limits.session_usd = usd;
+        }
+        if let Some(v) = cfg.overrides.model_turns {
+            config.limits.model_turns = v;
+        }
+        if let Some(v) = cfg.overrides.tool_calls {
+            config.limits.tool_calls = v;
+        }
+        if let Some(v) = cfg.overrides.wall_minutes {
+            config.limits.wall_minutes = v;
+        }
+        if let Some(v) = cfg.overrides.context_tokens {
+            config.limits.context_tokens = v;
+        }
+        let _ = config::apply_repo(&mut config, &cfg.workspace, cfg.trusted && !cfg.eval);
+        let price = config::price_for(&config.model, &cfg.homes.prices_file())
+            .map_err(|e| e.to_string())?;
+        retain_sessions(
+            &cfg.homes.sessions_dir(),
+            config.keep_days,
+            clock.unix_millis(),
+        )
+        .map_err(|e| e.to_string())?;
+        let lock_name = workspace_lock_name(&cfg.workspace);
+        let workspace_lock =
+            try_lock_exclusive(&cfg.homes.locks_dir().join(lock_name)).map_err(|_| {
+                format!(
+                    "another session is already running on {}",
+                    cfg.workspace.display()
+                )
+            })?;
+        let project =
+            Project::open(&cfg.workspace, config.refuse.clone()).map_err(|e| e.message)?;
+        let instructions = if cfg.trusted && !cfg.eval {
+            read_instructions(&cfg.workspace, config.limits.instruction_bytes)
+        } else {
+            None
+        };
+        let prefix = build_prefix(instructions.as_deref());
+        let session_id = new_session_id(clock.as_ref());
+        let mut log = SessionLog::create(&cfg.homes.sessions_dir(), &session_id)
+            .map_err(|e| e.to_string())?;
+        let prefix_blob = log
+            .write_blob(&prefix.to_blob())
+            .map_err(|e| e.to_string())?;
+        log.append(
+            clock.as_ref(),
+            Event::SessionStarted(SessionStarted {
+                session_id: session_id.clone(),
+                workspace: cfg.workspace.to_string_lossy().into_owned(),
+                trusted: cfg.trusted && !cfg.eval,
+                eval: cfg.eval,
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                provider: "anthropic".into(),
+                model: config.model.clone(),
+                effort: config.effort.clone(),
+                max_tokens: config.max_tokens,
+                api_version: API_VERSION.into(),
+                price: price.clone(),
+                limits: config.limits.clone(),
+                prefix_blob,
+            }),
+            &cfg.secrets,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            model: config.model.clone(),
+            effort: config.effort.clone(),
+            max_tokens: config.max_tokens,
+            homes: cfg.homes,
+            config,
+            log,
+            project,
+            prefix,
+            provider,
+            clock,
+            cancel,
+            secrets: cfg.secrets,
+            eval: cfg.eval,
+            trusted: cfg.trusted,
+            price,
+            turn: 0,
+            spent: 0.0,
+            model_turns: 0,
+            tool_calls: 0,
+            first_usage: true,
+            cache_read_after_first: 0,
+            input_after_first: 0,
+            last_input_total: 0,
+            wall_started: None,
+            invalid_in_a_row: 0,
+            last_fail: None,
+            last_ok: None,
+            ok_repeat: 0,
+            patch_fails: Default::default(),
+            running: false,
+            _workspace_lock: workspace_lock,
+        })
+    }
+
+    pub fn resume(
+        homes: Homes,
+        session_id: &str,
+        provider: Box<dyn Provider>,
+        clock: Box<dyn Clock>,
+        cancel: Arc<AtomicBool>,
+        secrets: Vec<String>,
+    ) -> Result<Self, String> {
+        let mut log = SessionLog::open_for_resume(&homes.sessions_dir(), session_id)
+            .map_err(|e| e.to_string())?;
+        log.recover_interrupted(clock.as_ref(), &secrets)
+            .map_err(|e| e.to_string())?;
+        let started = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionStarted(s) => Some(s.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "session has no start event".to_string())?;
+        log.append(
+            clock.as_ref(),
+            Event::SessionResumed(SessionResumed {
+                app_version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            &secrets,
+        )
+        .map_err(|e| e.to_string())?;
+        let prefix_bytes = log
+            .read_blob(&started.prefix_blob)
+            .map_err(|e| e.to_string())?;
+        let prefix = Prefix::from_blob(&prefix_bytes).map_err(|e| e.to_string())?;
+        let workspace = PathBuf::from(&started.workspace);
+        let lock_name = workspace_lock_name(&workspace);
+        let workspace_lock = try_lock_exclusive(&homes.locks_dir().join(lock_name))
+            .map_err(|_| "another session is already running on this folder".to_string())?;
+        let project = Project::open(&workspace, Vec::new()).map_err(|e| e.message)?;
+        let config = Config {
+            model: started.model.clone(),
+            effort: started.effort.clone(),
+            max_tokens: started.max_tokens,
+            limits: started.limits.clone(),
+            ..Config::default()
+        };
+        let mut engine = Self {
+            homes,
+            config,
+            log,
+            project,
+            prefix,
+            provider,
+            clock,
+            cancel,
+            secrets,
+            eval: started.eval,
+            trusted: started.trusted,
+            model: started.model,
+            effort: started.effort,
+            max_tokens: started.max_tokens,
+            price: started.price,
+            turn: 0,
+            spent: 0.0,
+            model_turns: 0,
+            tool_calls: 0,
+            first_usage: true,
+            cache_read_after_first: 0,
+            input_after_first: 0,
+            last_input_total: 0,
+            wall_started: None,
+            invalid_in_a_row: 0,
+            last_fail: None,
+            last_ok: None,
+            ok_repeat: 0,
+            patch_fails: Default::default(),
+            running: false,
+            _workspace_lock: workspace_lock,
+        };
+        engine.recompute();
+        Ok(engine)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.log.session_id
+    }
+
+    pub fn events(&self) -> &[Envelope] {
+        self.log.events()
+    }
+
+    pub fn events_path_for_test(&self) -> std::path::PathBuf {
+        self.log.dir.join("events.jsonl")
+    }
+
+    pub fn send_message(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<ExitKind, String> {
+        if self.running {
+            emit(ServerMessage::Live(LiveEvent::Error {
+                code: orchestre_protocol::ErrorCode::Busy,
+                message: "a turn is running".into(),
+            }));
+            return Err("busy".into());
+        }
+        self.running = true;
+        self.cancel.store(false, Ordering::SeqCst);
+        self.turn += 1;
+        self.wall_started = Some(Instant::now());
+        let notes = self.take_reject_notes();
+        self.append(
+            Event::UserMessage(UserMessage {
+                turn: self.turn,
+                text: text.to_string(),
+                notes,
+            }),
+            emit,
+        )?;
+        let kind = self.run_turn(emit);
+        self.running = false;
+        kind
+    }
+
+    pub fn continue_turn(
+        &mut self,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<ExitKind, String> {
+        if self.running {
+            return Err("busy".into());
+        }
+        self.running = true;
+        self.cancel.store(false, Ordering::SeqCst);
+        let kind = self.run_turn(emit);
+        self.running = false;
+        kind
+    }
+
+    pub fn reject_turn(
+        &mut self,
+        turn: u32,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        let (restored, left_alone, created) = self.restore_turn(turn)?;
+        for path in created {
+            let full = self
+                .project
+                .root
+                .join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let _ = std::fs::remove_file(full);
+        }
+        self.append(
+            Event::TurnRejected(TurnRejected {
+                turn,
+                restored,
+                left_alone,
+            }),
+            emit,
+        )?;
+        Ok(())
+    }
+
+    pub fn raise_budget(
+        &mut self,
+        limit: LimitKind,
+        value: f64,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        if self.eval {
+            return Err("eval mode cannot raise a budget".into());
+        }
+        let old = match limit {
+            LimitKind::SessionUsd => {
+                let old = self.config.limits.session_usd;
+                self.config.limits.session_usd = value;
+                old
+            }
+            LimitKind::ModelTurns => {
+                let old = self.config.limits.model_turns as f64;
+                self.config.limits.model_turns = value as u64;
+                old
+            }
+            LimitKind::ToolCalls => {
+                let old = self.config.limits.tool_calls as f64;
+                self.config.limits.tool_calls = value as u64;
+                old
+            }
+            LimitKind::WallMinutes => {
+                let old = self.config.limits.wall_minutes as f64;
+                self.config.limits.wall_minutes = value as u64;
+                old
+            }
+            LimitKind::ContextTokens => {
+                let old = self.config.limits.context_tokens as f64;
+                self.config.limits.context_tokens = value as u64;
+                old
+            }
+        };
+        self.append(
+            Event::BudgetRaised(BudgetRaised {
+                limit,
+                old,
+                new: value,
+            }),
+            emit,
+        )?;
+        Ok(())
+    }
+
+    fn run_turn(&mut self, emit: &mut dyn FnMut(ServerMessage)) -> Result<ExitKind, String> {
+        let mut max_tokens = self.max_tokens;
+        let mut output_retried = false;
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                self.finish_cancel(emit)?;
+                return Ok(ExitKind::Cancelled);
+            }
+            if let Some(kind) = self.check_limits(emit)? {
+                return Ok(kind);
+            }
+            let request = build_request(
+                &self.prefix,
+                self.log.events(),
+                &self.model,
+                &self.effort,
+                max_tokens,
+            );
+            let body = request_bytes(&request);
+            let estimated = if self.last_input_total == 0 {
+                prices::estimate_tokens(body.len())
+            } else {
+                self.last_input_total + prices::estimate_tokens(body.len())
+            };
+            if estimated > self.config.limits.context_tokens {
+                self.end_turn(
+                    TurnEndReason::ContextLimit,
+                    Some("the estimated context is over the limit".into()),
+                    emit,
+                )?;
+                return Ok(ExitKind::Limit);
+            }
+            let reserved = prices::reserve(&self.price, estimated, max_tokens);
+            if self.spent + reserved > self.config.limits.session_usd {
+                self.end_turn(
+                    TurnEndReason::Budget,
+                    Some(format!(
+                        "the next call needs about ${reserved:.4} and ${:.4} of ${:.2} is already spent",
+                        self.spent, self.config.limits.session_usd
+                    )),
+                    emit,
+                )?;
+                return Ok(ExitKind::Limit);
+            }
+            let mut outcome: Option<Result<(String, StreamOk), ()>> = None;
+            for attempt in 1..=3 {
+                if self.model_turns >= self.config.limits.model_turns {
+                    self.end_turn(
+                        TurnEndReason::Budget,
+                        Some("the model-turn limit is reached".into()),
+                        emit,
+                    )?;
+                    return Ok(ExitKind::Limit);
+                }
+                if attempt > 1 && self.spent + reserved > self.config.limits.session_usd {
+                    self.end_turn(
+                        TurnEndReason::Budget,
+                        Some("a retry would exceed the dollar budget".into()),
+                        emit,
+                    )?;
+                    return Ok(ExitKind::Limit);
+                }
+                let call_id = format!("call-{}-{}", self.turn, self.model_turns + 1);
+                self.append(
+                    Event::ModelRequest(ModelRequest {
+                        call_id: call_id.clone(),
+                        turn: self.turn,
+                        attempt,
+                        max_tokens,
+                        body_hash: sha256_hex(&body),
+                        estimated_input_tokens: estimated,
+                        reserved_usd: reserved,
+                        purpose: "turn".into(),
+                    }),
+                    emit,
+                )?;
+                self.model_turns += 1;
+                emit(ServerMessage::Live(LiveEvent::Status {
+                    status: Status::CallingModel,
+                }));
+                let mut on_delta = |block: u32, text: &str| {
+                    emit(ServerMessage::Live(LiveEvent::TextDelta {
+                        call_id: call_id.clone(),
+                        block,
+                        text: text.to_string(),
+                    }));
+                };
+                match self.provider.complete(
+                    &body,
+                    &self.cancel,
+                    self.clock.as_ref(),
+                    &mut on_delta,
+                ) {
+                    Ok(ok) => {
+                        outcome = Some(Ok((call_id, ok)));
+                        break;
+                    }
+                    Err(fail) => {
+                        let fail = *fail;
+                        if fail.class == "cancelled" || self.cancel.load(Ordering::SeqCst) {
+                            self.record_fail(&call_id, &fail, reserved, emit)?;
+                            self.finish_cancel(emit)?;
+                            return Ok(ExitKind::Cancelled);
+                        }
+                        self.record_fail(&call_id, &fail, reserved, emit)?;
+                        match retry_decision(&fail) {
+                            Retry::Stop => {
+                                self.end_turn(
+                                    TurnEndReason::ProviderError,
+                                    fail.message.clone(),
+                                    emit,
+                                )?;
+                                return Ok(ExitKind::Provider);
+                            }
+                            Retry::Retry if attempt < 3 => match wait_for(&fail, attempt) {
+                                Wait::Pause => {
+                                    self.end_turn(
+                                        TurnEndReason::ProviderUnavailable,
+                                        Some("the provider asked for a long wait".into()),
+                                        emit,
+                                    )?;
+                                    return Ok(ExitKind::Provider);
+                                }
+                                Wait::Sleep(duration) => {
+                                    emit(ServerMessage::Live(LiveEvent::Status {
+                                        status: Status::WaitingRetry {
+                                            seconds: duration.as_secs_f64(),
+                                        },
+                                    }));
+                                    self.clock.sleep(duration);
+                                }
+                            },
+                            Retry::Retry => {
+                                self.end_turn(
+                                    TurnEndReason::ProviderUnavailable,
+                                    Some("the provider failed three times".into()),
+                                    emit,
+                                )?;
+                                return Ok(ExitKind::Provider);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(Ok((call_id, ok))) = outcome else {
+                self.end_turn(
+                    TurnEndReason::ProviderUnavailable,
+                    Some("the provider failed three times".into()),
+                    emit,
+                )?;
+                return Ok(ExitKind::Provider);
+            };
+            match ok.stop_reason.as_str() {
+                "max_tokens" => {
+                    self.record_discard(&call_id, &ok, "max_tokens", emit)?;
+                    if !output_retried {
+                        output_retried = true;
+                        max_tokens = max_tokens.saturating_mul(2);
+                        continue;
+                    }
+                    self.end_turn(TurnEndReason::OutputLimit, None, emit)?;
+                    return Ok(ExitKind::Limit);
+                }
+                "refusal" => {
+                    self.record_discard(&call_id, &ok, "refusal", emit)?;
+                    self.end_turn(TurnEndReason::Refused, None, emit)?;
+                    return Ok(ExitKind::Provider);
+                }
+                "model_context_window_exceeded" => {
+                    self.record_discard(&call_id, &ok, "model_context_window_exceeded", emit)?;
+                    self.end_turn(TurnEndReason::ContextLimit, None, emit)?;
+                    return Ok(ExitKind::Limit);
+                }
+                "schema_enforcement_failed" => {
+                    self.record_discard(&call_id, &ok, "schema_enforcement_failed", emit)?;
+                    continue;
+                }
+                "end_turn" | "tool_use" => {
+                    self.record_response(&call_id, &ok, emit)?;
+                    if ok.stop_reason == "end_turn" {
+                        self.end_turn(TurnEndReason::Done, None, emit)?;
+                        return Ok(ExitKind::Done);
+                    }
+                    if let Some(kind) = self.run_tools(&ok, emit)? {
+                        return Ok(kind);
+                    }
+                }
+                other => {
+                    self.record_discard(&call_id, &ok, other, emit)?;
+                    self.end_turn(
+                        TurnEndReason::ProviderError,
+                        Some(format!("unexpected stop reason {other}")),
+                        emit,
+                    )?;
+                    return Ok(ExitKind::Provider);
+                }
+            }
+        }
+    }
+
+    fn run_tools(
+        &mut self,
+        ok: &StreamOk,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<Option<ExitKind>, String> {
+        let calls: Vec<(String, String, String)> = ok
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse {
+                    id,
+                    name,
+                    input_json,
+                } => Some((id.clone(), name.clone(), input_json.clone())),
+                _ => None,
+            })
+            .collect();
+        let sequential = calls.iter().any(|(_, name, _)| name == "apply_patch");
+        let _ = sequential;
+        for (id, name, input_json) in calls {
+            if self.cancel.load(Ordering::SeqCst) {
+                self.append(
+                    Event::ToolResult(ToolResult {
+                        tool_use_id: id,
+                        status: ToolStatus::Cancelled,
+                        text: "cancelled".into(),
+                        full_output_blob: None,
+                        duration_ms: 0,
+                    }),
+                    emit,
+                )?;
+                continue;
+            }
+            if self.tool_calls >= self.config.limits.tool_calls {
+                self.append(
+                    Event::ToolResult(ToolResult {
+                        tool_use_id: id,
+                        status: ToolStatus::NotRun,
+                        text: "not run: the tool-call limit is reached".into(),
+                        full_output_blob: None,
+                        duration_ms: 0,
+                    }),
+                    emit,
+                )?;
+                self.end_turn(
+                    TurnEndReason::Budget,
+                    Some("the tool-call limit is reached".into()),
+                    emit,
+                )?;
+                return Ok(Some(ExitKind::Limit));
+            }
+            let parsed = if input_json.is_empty() {
+                Ok(serde_json::json!({}))
+            } else {
+                serde_json::from_str::<serde_json::Value>(&input_json)
+            };
+            let (input, invalid) = match parsed {
+                Ok(v) => (v, false),
+                Err(_) => (serde_json::json!({}), true),
+            };
+            self.append(
+                Event::ToolStarted(ToolStarted {
+                    tool_use_id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    side_effects: name == "apply_patch",
+                }),
+                emit,
+            )?;
+            self.tool_calls += 1;
+            emit(ServerMessage::Live(LiveEvent::Status {
+                status: Status::RunningTool { name: name.clone() },
+            }));
+            let started = Instant::now();
+            let output = if invalid {
+                crate::tools::ToolOutput {
+                    text: format!(
+                        "error: bad_path: the tool input is not valid JSON: {input_json}"
+                    ),
+                    status_ok: false,
+                    denied: false,
+                    file_change: None,
+                }
+            } else if !matches!(name.as_str(), "read" | "grep" | "glob" | "apply_patch") {
+                crate::tools::ToolOutput {
+                    text: format!("error: bad_path: unknown tool {name}"),
+                    status_ok: false,
+                    denied: false,
+                    file_change: None,
+                }
+            } else {
+                run_tool(&self.project, &self.log, &self.config.limits, &name, &input)
+            };
+            if let Some(change) = &output.file_change {
+                let pre = match &change.pre_image {
+                    Some(bytes) => Some(self.log.write_blob(bytes).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let hash_after = sha256_hex(&change.after);
+                let diff = unified_diff(
+                    &change.path,
+                    change.pre_image.as_deref().unwrap_or(&[]),
+                    &change.after,
+                );
+                let diff_blob = self
+                    .log
+                    .write_blob(diff.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                self.append(
+                    Event::FileChanged(FileChange {
+                        turn: self.turn,
+                        tool_use_id: id.clone(),
+                        path: change.path.clone(),
+                        pre_image: pre,
+                        hash_after,
+                        diff_blob,
+                        diff: diff.clone(),
+                        created_dirs: change.created_dirs.clone(),
+                    }),
+                    emit,
+                )?;
+                if let Err(err) = commit_patch(&self.project, change) {
+                    self.append(
+                        Event::ToolResult(ToolResult {
+                            tool_use_id: id,
+                            status: ToolStatus::Error,
+                            text: err.message,
+                            full_output_blob: None,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        }),
+                        emit,
+                    )?;
+                    continue;
+                }
+            }
+            let status = if output.status_ok {
+                ToolStatus::Ok
+            } else if output.denied {
+                ToolStatus::Denied
+            } else {
+                ToolStatus::Error
+            };
+            let key = format!("{name}:{input}");
+            if output.status_ok {
+                self.invalid_in_a_row = 0;
+                if self
+                    .last_ok
+                    .as_ref()
+                    .is_some_and(|(k, t, _)| k == &key && t == &output.text)
+                {
+                    self.ok_repeat += 1;
+                } else {
+                    self.ok_repeat = 1;
+                }
+                self.last_ok = Some((key, output.text.clone(), name.clone()));
+                if name == "apply_patch"
+                    && let Some(path) = input["path"].as_str()
+                {
+                    self.patch_fails.remove(path);
+                }
+            } else {
+                self.last_ok = None;
+                self.ok_repeat = 0;
+                if invalid
+                    || name != "read" && name != "grep" && name != "glob" && name != "apply_patch"
+                {
+                    self.invalid_in_a_row += 1;
+                } else {
+                    self.invalid_in_a_row = 0;
+                }
+                if self.last_fail.as_ref().is_some_and(|(k, _)| k == &key) {
+                    self.end_after_tool(&id, status, &output.text, started, emit)?;
+                    self.end_turn(
+                        TurnEndReason::Loop,
+                        Some("the same call failed twice".into()),
+                        emit,
+                    )?;
+                    return Ok(Some(ExitKind::Limit));
+                }
+                self.last_fail = Some((key, output.text.clone()));
+                if name == "apply_patch"
+                    && let Some(path) = input["path"].as_str()
+                {
+                    let n = self.patch_fails.entry(path.to_string()).or_insert(0);
+                    *n += 1;
+                    if *n >= 2 {
+                        self.end_after_tool(&id, status, &output.text, started, emit)?;
+                        self.end_turn(
+                            TurnEndReason::Loop,
+                            Some("two failed patches on the same file".into()),
+                            emit,
+                        )?;
+                        return Ok(Some(ExitKind::Limit));
+                    }
+                }
+            }
+            if self.ok_repeat >= 3 {
+                self.end_after_tool(&id, status, &output.text, started, emit)?;
+                self.end_turn(
+                    TurnEndReason::Loop,
+                    Some("the same call succeeded three times with the same result".into()),
+                    emit,
+                )?;
+                return Ok(Some(ExitKind::Limit));
+            }
+            if self.invalid_in_a_row >= 3 {
+                self.end_after_tool(&id, status, &output.text, started, emit)?;
+                self.end_turn(
+                    TurnEndReason::Loop,
+                    Some("three invalid tool calls in a row".into()),
+                    emit,
+                )?;
+                return Ok(Some(ExitKind::Limit));
+            }
+            self.append(
+                Event::ToolResult(ToolResult {
+                    tool_use_id: id,
+                    status,
+                    text: output.text,
+                    full_output_blob: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                }),
+                emit,
+            )?;
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            self.finish_cancel(emit)?;
+            return Ok(Some(ExitKind::Cancelled));
+        }
+        Ok(None)
+    }
+
+    fn end_after_tool(
+        &mut self,
+        id: &str,
+        status: ToolStatus,
+        text: &str,
+        started: Instant,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        self.append(
+            Event::ToolResult(ToolResult {
+                tool_use_id: id.to_string(),
+                status,
+                text: text.to_string(),
+                full_output_blob: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+            }),
+            emit,
+        )
+    }
+
+    fn record_response(
+        &mut self,
+        call_id: &str,
+        ok: &StreamOk,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        let usd = prices::cost(&self.price, &ok.usage);
+        self.spent += usd;
+        self.note_usage(&ok.usage);
+        self.append(
+            Event::ModelResponse(ModelResponse {
+                call_id: call_id.to_string(),
+                message_id: ok.message_id.clone(),
+                request_id: ok.request_id.clone(),
+                content: ok.content.clone(),
+                stop_reason: ok.stop_reason.clone(),
+                usage: ok.usage.clone(),
+                usd,
+            }),
+            emit,
+        )?;
+        emit(ServerMessage::Live(LiveEvent::UsageSnapshot(
+            self.snapshot(),
+        )));
+        Ok(())
+    }
+
+    fn record_discard(
+        &mut self,
+        call_id: &str,
+        ok: &StreamOk,
+        class: &str,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        let usd = prices::cost(&self.price, &ok.usage);
+        self.spent += usd;
+        self.append(
+            Event::ModelFailed(ModelFailed {
+                call_id: call_id.to_string(),
+                class: class.to_string(),
+                http_status: Some(200),
+                error_type: None,
+                message: Some(class.to_string()),
+                request_id: ok.request_id.clone(),
+                retry_after_seconds: None,
+                usage: Some(ok.usage.clone()),
+                usd,
+                estimated: false,
+            }),
+            emit,
+        )
+    }
+
+    fn record_fail(
+        &mut self,
+        call_id: &str,
+        fail: &CallFailure,
+        reserved: f64,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        let usd = if fail.estimated { reserved } else { 0.0 };
+        self.spent += usd;
+        self.append(
+            Event::ModelFailed(ModelFailed {
+                call_id: call_id.to_string(),
+                class: fail.class.clone(),
+                http_status: fail.http_status,
+                error_type: fail.error_type.clone(),
+                message: fail.message.clone(),
+                request_id: fail.request_id.clone(),
+                retry_after_seconds: fail.retry_after_seconds,
+                usage: fail.usage.clone(),
+                usd,
+                estimated: fail.estimated,
+            }),
+            emit,
+        )
+    }
+
+    fn finish_cancel(&mut self, emit: &mut dyn FnMut(ServerMessage)) -> Result<(), String> {
+        self.end_turn(TurnEndReason::Cancelled, None, emit)
+    }
+
+    fn end_turn(
+        &mut self,
+        reason: TurnEndReason,
+        detail: Option<String>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), String> {
+        self.append(
+            Event::TurnEnded(TurnEnded {
+                turn: self.turn,
+                reason,
+                detail,
+            }),
+            emit,
+        )?;
+        emit(ServerMessage::Live(LiveEvent::Status {
+            status: Status::Idle,
+        }));
+        Ok(())
+    }
+
+    fn append(&mut self, event: Event, emit: &mut dyn FnMut(ServerMessage)) -> Result<(), String> {
+        let env = self
+            .log
+            .append(self.clock.as_ref(), event, &self.secrets)
+            .map_err(|e| e.to_string())?;
+        emit(ServerMessage::Durable(Box::new(env)));
+        Ok(())
+    }
+
+    fn check_limits(
+        &mut self,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<Option<ExitKind>, String> {
+        if self.model_turns >= self.config.limits.model_turns {
+            self.end_turn(
+                TurnEndReason::Budget,
+                Some("the model-turn limit is reached".into()),
+                emit,
+            )?;
+            return Ok(Some(ExitKind::Limit));
+        }
+        if let Some(start) = self.wall_started
+            && start.elapsed().as_secs() >= self.config.limits.wall_minutes * 60
+        {
+            self.end_turn(
+                TurnEndReason::Budget,
+                Some("the wall-time limit is reached".into()),
+                emit,
+            )?;
+            return Ok(Some(ExitKind::Limit));
+        }
+        if self.spent >= self.config.limits.session_usd * 0.8 {
+            emit(ServerMessage::Live(LiveEvent::BudgetWarning {
+                limit: LimitKind::SessionUsd,
+                used: self.spent,
+                max: self.config.limits.session_usd,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn note_usage(&mut self, usage: &Usage) {
+        self.last_input_total = usage.input_total();
+        if self.first_usage {
+            self.first_usage = false;
+        } else {
+            self.cache_read_after_first += usage.cache_read;
+            self.input_after_first += usage.input_total();
+        }
+    }
+
+    fn snapshot(&self) -> UsageSnapshot {
+        UsageSnapshot {
+            usd: self.spent,
+            cache_read_share: if self.input_after_first == 0 {
+                None
+            } else {
+                Some(self.cache_read_after_first as f64 / self.input_after_first as f64)
+            },
+            context_tokens: self.last_input_total,
+            context_limit: self.config.limits.context_tokens,
+            usd_limit: self.config.limits.session_usd,
+            model_turns: self.model_turns,
+            model_turns_limit: self.config.limits.model_turns,
+            tool_calls: self.tool_calls,
+            tool_calls_limit: self.config.limits.tool_calls,
+            ..UsageSnapshot::default()
+        }
+    }
+
+    fn recompute(&mut self) {
+        let events = self.log.events().to_vec();
+        for env in events {
+            match env.event {
+                Event::UserMessage(msg) => self.turn = self.turn.max(msg.turn),
+                Event::ModelRequest(_) => self.model_turns += 1,
+                Event::ModelResponse(resp) => {
+                    self.spent += resp.usd;
+                    self.note_usage(&resp.usage);
+                }
+                Event::ModelFailed(fail) => self.spent += fail.usd,
+                Event::ToolStarted(_) => self.tool_calls += 1,
+                Event::BudgetRaised(b) => match b.limit {
+                    LimitKind::SessionUsd => self.config.limits.session_usd = b.new,
+                    LimitKind::ModelTurns => self.config.limits.model_turns = b.new as u64,
+                    LimitKind::ToolCalls => self.config.limits.tool_calls = b.new as u64,
+                    LimitKind::WallMinutes => self.config.limits.wall_minutes = b.new as u64,
+                    LimitKind::ContextTokens => self.config.limits.context_tokens = b.new as u64,
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn take_reject_notes(&self) -> Vec<String> {
+        match self.log.events().iter().rev().find_map(|e| match &e.event {
+            Event::TurnRejected(_) | Event::UserMessage(_) => Some(&e.event),
+            _ => None,
+        }) {
+            Some(Event::TurnRejected(rej)) => vec![format!(
+                "The last turn was rejected. Restored files: {}.",
+                rej.restored.join(", ")
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    fn restore_turn(&self, turn: u32) -> Result<Restore, String> {
+        let mut restored = Vec::new();
+        let mut left = Vec::new();
+        let mut created = Vec::new();
+        let changes: Vec<FileChange> = self
+            .log
+            .events()
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::FileChanged(c) if c.turn == turn => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for change in changes.iter().rev() {
+            if !seen.insert(change.path.clone()) {
+                continue;
+            }
+            let full = self
+                .project
+                .root
+                .join(change.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let current = std::fs::read(&full).ok();
+            let current_hash = current.as_ref().map(|b| sha256_hex(b));
+            if current_hash.as_deref() != Some(change.hash_after.as_str()) {
+                left.push(orchestre_protocol::KeptFile {
+                    path: change.path.clone(),
+                    reason: "the file changed after the agent wrote it".into(),
+                    saved_copy: change.pre_image.clone(),
+                });
+                continue;
+            }
+            if let Some(pre) = &change.pre_image {
+                let bytes = self.log.read_blob(pre).map_err(|e| e.to_string())?;
+                std::fs::write(&full, bytes).map_err(|e| e.to_string())?;
+                restored.push(change.path.clone());
+            } else {
+                created.push(change.path.clone());
+                restored.push(change.path.clone());
+            }
+        }
+        Ok((restored, left, created))
+    }
+}
+
+fn workspace_lock_name(workspace: &Path) -> String {
+    let canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    format!("{}.lock", sha256_hex(canon.to_string_lossy().as_bytes()))
+}
+
+fn read_instructions(workspace: &Path, cap: u64) -> Option<String> {
+    let path = workspace.join("AGENTS.md");
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.len() as u64 <= cap {
+        Some(text)
+    } else {
+        let mut cut = cap as usize;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let slice = &text[..cut];
+        let slice = slice.rsplit_once('\n').map(|(a, _)| a).unwrap_or(slice);
+        Some(format!("{slice}\n[instructions cut at the size limit]"))
+    }
+}
+
+pub fn load_api_key(store: &dyn CredentialStore, target: &str) -> Result<String, String> {
+    match store.get(target) {
+        Ok(Some(key)) if !key.is_empty() => Ok(key),
+        Ok(_) => Err("no API key is stored. Run `orchestre key set`.".into()),
+        Err(err) => Err(format!("the API key could not be read: {err}")),
+    }
+}
+
+pub fn default_engine_homes() -> Homes {
+    default_homes()
+}
+
+pub fn default_key_store() -> Box<dyn CredentialStore> {
+    default_store()
+}

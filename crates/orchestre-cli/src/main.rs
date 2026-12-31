@@ -1,0 +1,396 @@
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use clap::{Parser, Subcommand};
+use orchestre_core::{
+    AnthropicProvider, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply, Provider,
+    SystemClock, default_engine_homes, default_key_store, load_api_key, text_reply,
+};
+use orchestre_protocol::{Overrides, ServerMessage};
+use orchestre_win::api_key_target;
+
+#[derive(Parser)]
+#[command(name = "orchestre", about = "Headless coding orchestrator")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Run {
+        task: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        budget_usd: Option<f64>,
+        #[arg(long)]
+        eval: bool,
+        /// Use the scripted fake provider. Never calls a paid API.
+        #[arg(long)]
+        fake: bool,
+    },
+    Chat {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        fake: bool,
+    },
+    Resume {
+        session_id: String,
+        #[arg(long)]
+        fake: bool,
+    },
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    List,
+    Show { id: String },
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    Set,
+    Status,
+    Delete,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Commands::Run {
+            task,
+            workspace,
+            budget_usd,
+            eval,
+            fake,
+        } => run_once(task, workspace, budget_usd, eval, fake),
+        Commands::Chat { workspace, fake } => chat(workspace, fake),
+        Commands::Resume { session_id, fake } => resume(&session_id, fake),
+        Commands::Sessions { cmd } => sessions(cmd),
+        Commands::Key { cmd } => key(cmd),
+    };
+    std::process::exit(code);
+}
+
+fn run_once(
+    task: String,
+    workspace: Option<PathBuf>,
+    budget_usd: Option<f64>,
+    eval: bool,
+    fake: bool,
+) -> i32 {
+    let workspace =
+        workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+    let (provider, secrets) = match provider(fake) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let trusted = trust_folder(&workspace, eval);
+    let mut engine = match Engine::start(
+        EngineConfig {
+            homes: default_engine_homes(),
+            workspace,
+            eval,
+            trusted,
+            overrides: Overrides {
+                budget_usd,
+                ..Overrides::default()
+            },
+            secrets,
+        },
+        provider,
+        Box::new(SystemClock),
+        orchestre_core::provider_cancel(),
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("{err}");
+            return if err.contains("config") || err.contains("unknown model") {
+                2
+            } else {
+                1
+            };
+        }
+    };
+    eprintln!("session {}", engine.session_id());
+    let cancel = engine.cancel.clone();
+    install_cancel(cancel);
+    let mut emit = printer();
+    match engine.send_message(&task, &mut emit) {
+        Ok(kind) => kind.code(),
+        Err(_) => 1,
+    }
+}
+
+fn chat(workspace: Option<PathBuf>, fake: bool) -> i32 {
+    let workspace =
+        workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+    let (provider, secrets) = match provider(fake) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let trusted = trust_folder(&workspace, false);
+    let mut engine = match Engine::start(
+        EngineConfig {
+            homes: default_engine_homes(),
+            workspace,
+            eval: false,
+            trusted,
+            overrides: Overrides::default(),
+            secrets,
+        },
+        provider,
+        Box::new(SystemClock),
+        orchestre_core::provider_cancel(),
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    eprintln!("session {}", engine.session_id());
+    install_cancel(engine.cancel.clone());
+    let stdin = io::stdin();
+    let mut last = ExitKind::Done;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut emit = printer();
+        let result = match line {
+            "/quit" => break,
+            "/cancel" => {
+                engine.cancel.store(true, Ordering::SeqCst);
+                Ok(ExitKind::Cancelled)
+            }
+            "/continue" => engine.continue_turn(&mut emit),
+            "/reject" => {
+                let turn = engine
+                    .events()
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.event {
+                        orchestre_protocol::Event::UserMessage(m) => Some(m.turn),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                engine.reject_turn(turn, &mut emit).map(|_| ExitKind::Done)
+            }
+            other if other.starts_with("/budget ") => {
+                let parts: Vec<_> = other.split_whitespace().collect();
+                if parts.len() != 3 {
+                    eprintln!("usage: /budget session_usd 3.0");
+                    continue;
+                }
+                let limit = match parts[1] {
+                    "session_usd" => orchestre_protocol::LimitKind::SessionUsd,
+                    "model_turns" => orchestre_protocol::LimitKind::ModelTurns,
+                    "tool_calls" => orchestre_protocol::LimitKind::ToolCalls,
+                    "wall_minutes" => orchestre_protocol::LimitKind::WallMinutes,
+                    "context_tokens" => orchestre_protocol::LimitKind::ContextTokens,
+                    _ => {
+                        eprintln!("unknown limit");
+                        continue;
+                    }
+                };
+                let value: f64 = parts[2].parse().unwrap_or(0.0);
+                engine
+                    .raise_budget(limit, value, &mut emit)
+                    .map(|_| ExitKind::Done)
+            }
+            text => engine.send_message(text, &mut emit),
+        };
+        match result {
+            Ok(kind) => last = kind,
+            Err(err) => eprintln!("{err}"),
+        }
+    }
+    let _ = last;
+    0
+}
+
+fn resume(session_id: &str, fake: bool) -> i32 {
+    let (provider, secrets) = match provider(fake) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    match Engine::resume(
+        default_engine_homes(),
+        session_id,
+        provider,
+        Box::new(SystemClock),
+        orchestre_core::provider_cancel(),
+        secrets,
+    ) {
+        Ok(engine) => {
+            println!("resumed {}", engine.session_id());
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn sessions(cmd: SessionCmd) -> i32 {
+    let root = default_engine_homes().sessions_dir();
+    match cmd {
+        SessionCmd::List => {
+            for id in orchestre_core::list_sessions(&root) {
+                println!("{id}");
+            }
+            0
+        }
+        SessionCmd::Show { id } => {
+            let path = root.join(&id).join("events.jsonl");
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    1
+                }
+            }
+        }
+        SessionCmd::Delete { id } => match orchestre_core::delete_session(&root, &id) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        },
+    }
+}
+
+fn key(cmd: KeyCmd) -> i32 {
+    let store = default_key_store();
+    let target = api_key_target();
+    match cmd {
+        KeyCmd::Set => {
+            eprint!("API key: ");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).is_err() {
+                return 2;
+            }
+            let key = line.trim();
+            if key.is_empty() {
+                eprintln!("no key entered");
+                return 2;
+            }
+            if store.set(target, key).is_err() {
+                eprintln!("the key could not be stored");
+                return 1;
+            }
+            println!("stored");
+            0
+        }
+        KeyCmd::Status => match store.get(target) {
+            Ok(Some(_)) => {
+                println!("a key is stored");
+                0
+            }
+            Ok(None) => {
+                println!("no key is stored");
+                0
+            }
+            Err(_) => 1,
+        },
+        KeyCmd::Delete => {
+            let _ = store.delete(target);
+            println!("deleted");
+            0
+        }
+    }
+}
+
+fn provider(fake: bool) -> Result<(Box<dyn Provider>, Vec<String>), i32> {
+    if fake || std::env::var_os("ORCHESTRE_FAKE").is_some() {
+        return Ok((
+            Box::new(FakeProvider::new(vec![FakeReply::Ok(text_reply(
+                "The fake provider is in use. No paid API was called.",
+            ))])),
+            Vec::new(),
+        ));
+    }
+    let store = default_key_store();
+    match load_api_key(store.as_ref(), api_key_target()) {
+        Ok(key) => Ok((Box::new(AnthropicProvider::new(key.clone())), vec![key])),
+        Err(err) => {
+            eprintln!("{err}");
+            Err(2)
+        }
+    }
+}
+
+fn trust_folder(workspace: &PathBuf, eval: bool) -> bool {
+    if eval || !io::stdin().is_terminal() {
+        return false;
+    }
+    let homes = default_engine_homes();
+    let canon = std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.clone())
+        .to_string_lossy()
+        .into_owned();
+    let mut trusted = orchestre_core::trusted_folders(&homes.trusted_file());
+    if trusted.iter().any(|p| p == &canon) {
+        return true;
+    }
+    eprint!("Trust this folder and load its instructions? [y/N] ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    let yes = matches!(line.trim(), "y" | "Y" | "yes");
+    if yes {
+        trusted.push(canon);
+        let _ = orchestre_core::save_trusted(&homes.trusted_file(), &trusted);
+    }
+    yes
+}
+
+fn printer() -> impl FnMut(ServerMessage) {
+    |msg| match msg {
+        ServerMessage::Live(orchestre_protocol::LiveEvent::TextDelta { text, .. }) => {
+            print!("{text}");
+            let _ = io::stdout().flush();
+        }
+        ServerMessage::Durable(env) => {
+            if let orchestre_protocol::Event::TurnEnded(end) = &env.event {
+                println!();
+                if let Some(detail) = &end.detail {
+                    eprintln!("{detail}");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn install_cancel(flag: Arc<std::sync::atomic::AtomicBool>) {
+    let _ = ctrlc_install(flag);
+}
+
+fn ctrlc_install(flag: Arc<std::sync::atomic::AtomicBool>) -> Result<(), ()> {
+    // Without a signal crate, tests and non-interactive runs cancel through the protocol.
+    let _ = flag;
+    Ok(())
+}
