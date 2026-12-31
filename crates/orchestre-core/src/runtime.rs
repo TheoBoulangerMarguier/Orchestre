@@ -4,13 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use orchestre_protocol::{
-    BudgetRaised, ContentBlock, Envelope, Event, FileChange, LimitKind, LiveEvent, ModelFailed,
-    ModelRequest, ModelResponse, Overrides, ServerMessage, SessionResumed, SessionStarted, Status,
-    ToolResult, ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage,
-    UsageSnapshot, UserMessage,
+    BudgetRaised, ContentBlock, Decision, Envelope, Event, FileChange, LimitKind, LiveEvent,
+    ModelFailed, ModelRequest, ModelResponse, Overrides, PermissionAction, PermissionDecision,
+    PermissionRequest, Scope, ServerMessage, SessionResumed, SessionStarted, Status, ToolResult,
+    ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage, UsageSnapshot,
+    UserMessage,
 };
 use orchestre_win::{CredentialStore, Homes, default_homes, default_store, try_lock_exclusive};
 
+use crate::approval::{
+    AnswerError, ApprovalBook, AskOutcome, action_hash, new_request_id, scopes_for, strip_action,
+};
 use crate::clock::Clock;
 use crate::config::{self, Config};
 use crate::hash::sha256_hex;
@@ -92,6 +96,7 @@ pub struct Engine {
     ok_repeat: u32,
     patch_fails: std::collections::HashMap<String, u32>,
     running: bool,
+    approvals: ApprovalBook,
     _workspace_lock: orchestre_win::FileLock,
 }
 
@@ -208,6 +213,7 @@ impl Engine {
             ok_repeat: 0,
             patch_fails: Default::default(),
             running: false,
+            approvals: ApprovalBook::default(),
             _workspace_lock: workspace_lock,
         })
     }
@@ -256,6 +262,7 @@ impl Engine {
             limits: started.limits.clone(),
             ..Config::default()
         };
+        let approvals = ApprovalBook::from_events(log.events());
         let mut engine = Self {
             homes,
             config,
@@ -287,6 +294,7 @@ impl Engine {
             ok_repeat: 0,
             patch_fails: Default::default(),
             running: false,
+            approvals,
             _workspace_lock: workspace_lock,
         };
         engine.recompute();
@@ -303,6 +311,96 @@ impl Engine {
 
     pub fn events_path_for_test(&self) -> std::path::PathBuf {
         self.log.dir.join("events.jsonl")
+    }
+
+    /// Record an approval request. Eval mode denies it and logs the denial.
+    /// Outside eval, the request stays open until `answer_approval`.
+    /// This does not start a process and does not add a shell tool.
+    pub fn ask_approval(
+        &mut self,
+        tool_use_id: &str,
+        action: PermissionAction,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<AskOutcome, String> {
+        let action = strip_action(&action);
+        let hash = action_hash(&action);
+        if self.approvals.granted(&hash) {
+            let request_id = new_request_id();
+            let request = PermissionRequest {
+                request_id: request_id.clone(),
+                turn: self.turn,
+                tool_use_id: tool_use_id.to_string(),
+                scopes: scopes_for(action.kind),
+                hash: hash.clone(),
+                action,
+            };
+            self.append(Event::PermissionRequest(request.clone()), emit)?;
+            let decision = PermissionDecision {
+                request_id,
+                decision: Decision::Allow,
+                scope: Scope::Session,
+                by: "session_grant".into(),
+            };
+            self.append(Event::PermissionDecision(decision.clone()), emit)?;
+            self.approvals.remember_decision(&request, &decision);
+            return Ok(AskOutcome::Allowed);
+        }
+        let request = PermissionRequest {
+            request_id: new_request_id(),
+            turn: self.turn,
+            tool_use_id: tool_use_id.to_string(),
+            scopes: scopes_for(action.kind),
+            hash,
+            action,
+        };
+        self.append(Event::PermissionRequest(request.clone()), emit)?;
+        self.approvals.remember_open(request.clone());
+        emit(ServerMessage::Live(LiveEvent::Status {
+            status: Status::WaitingApproval {
+                request_id: request.request_id.clone(),
+            },
+        }));
+        if self.eval {
+            return self.finish_answer(&request, Decision::Deny, Scope::Once, "eval", emit);
+        }
+        Ok(AskOutcome::Waiting {
+            request_id: request.request_id,
+        })
+    }
+
+    /// The first answer wins. A later answer returns `already_decided`.
+    pub fn answer_approval(
+        &mut self,
+        request_id: &str,
+        decision: Decision,
+        scope: Scope,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<AskOutcome, AnswerError> {
+        let request = self.approvals.answer(request_id, scope)?.clone();
+        self.finish_answer(&request, decision, scope, "user", emit)
+            .map_err(|_| AnswerError::Unknown)
+    }
+
+    fn finish_answer(
+        &mut self,
+        request: &PermissionRequest,
+        decision: Decision,
+        scope: Scope,
+        by: &str,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<AskOutcome, String> {
+        let recorded = PermissionDecision {
+            request_id: request.request_id.clone(),
+            decision,
+            scope,
+            by: by.to_string(),
+        };
+        self.append(Event::PermissionDecision(recorded.clone()), emit)?;
+        self.approvals.remember_decision(request, &recorded);
+        Ok(match decision {
+            Decision::Allow => AskOutcome::Allowed,
+            Decision::Deny => AskOutcome::Denied,
+        })
     }
 
     pub fn send_message(

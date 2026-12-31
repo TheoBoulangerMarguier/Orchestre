@@ -1,10 +1,13 @@
 //! Orchestre core: one agent loop whose request is a pure function of the session log.
 
+mod approval;
+mod classify;
 mod clock;
 mod config;
 mod decode;
 mod hash;
 mod names;
+mod output;
 mod paths;
 mod prices;
 mod prompt;
@@ -15,8 +18,11 @@ mod tools;
 
 pub mod runtime;
 
+pub use approval::{AnswerError, AskOutcome};
+pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{Config, ConfigError};
+pub use output::filter_command_output;
 pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
 pub use provider::{
     AnthropicProvider, CallFailure, FakeProvider, FakeReply, Provider, StreamOk, parse_sse,

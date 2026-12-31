@@ -3,10 +3,14 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use orchestre_core::{
-    Config, Engine, EngineConfig, ExitKind, FakeClock, FakeProvider, FakeReply, SessionLog,
-    SystemClock, build_prefix, build_request, parse_sse, request_bytes, text_reply, tool_reply,
+    AnswerError, AskOutcome, Config, Engine, EngineConfig, ExitKind, FakeClock, FakeProvider,
+    FakeReply, SessionLog, SystemClock, build_prefix, build_request, parse_sse, request_bytes,
+    text_reply, tool_reply,
 };
-use orchestre_protocol::{Event, Overrides, ServerMessage, ToolStatus, TurnEndReason, Usage};
+use orchestre_protocol::{
+    ActionKind, Decision, Event, Overrides, PermissionAction, Scope, ServerMessage, ToolStatus,
+    TurnEndReason, Usage,
+};
 use orchestre_win::Homes;
 use serde_json::json;
 use tempfile::TempDir;
@@ -316,14 +320,20 @@ data: {\"type\":\"message_stop\"}\n\
 fn cancel_during_a_hang_ends_the_turn() {
     let home = tempfile::tempdir().unwrap();
     let ws = workspace();
-    let mut engine = start(
-        home.path(),
-        ws.path(),
-        FakeProvider::new(vec![FakeReply::HangUntilCancel]),
-    );
+    let provider = FakeProvider::new(vec![FakeReply::HangUntilCancel]);
+    // send_message clears cancel at the start of the turn. Cancelling on a timer
+    // can land before that clear, and the hang then waits forever.
+    let hanging = provider.hanging.clone();
+    let mut engine = start(home.path(), ws.path(), provider);
     let cancel = engine.cancel.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        let start = std::time::Instant::now();
+        while !hanging.load(Ordering::SeqCst) {
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         cancel.store(true, Ordering::SeqCst);
     });
     let kind = engine.send_message("wait", &mut |_| {}).unwrap();
@@ -519,6 +529,74 @@ fn resume_after_an_unfinished_call_charges_the_reserve() {
     assert_eq!(fail.class, "interrupted");
     assert!((fail.usd - 0.16).abs() < 1e-12);
     assert!(fail.estimated);
+}
+
+fn fake_action() -> PermissionAction {
+    PermissionAction {
+        kind: ActionKind::Git,
+        title: "fake tool".into(),
+        program: Some("git".into()),
+        args: vec!["status".into()],
+        cwd: Some(".".into()),
+        url: None,
+        warnings: vec![],
+    }
+}
+
+#[test]
+fn eval_denies_a_fake_tool_that_needs_approval() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace();
+    let mut engine = start(home.path(), ws.path(), FakeProvider::new(vec![]));
+    let outcome = engine
+        .ask_approval("fake-1", fake_action(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome, AskOutcome::Denied);
+    let request = engine.events().iter().find_map(|e| match &e.event {
+        Event::PermissionRequest(request) => Some(request.clone()),
+        _ => None,
+    });
+    let decision = engine.events().iter().find_map(|e| match &e.event {
+        Event::PermissionDecision(decision) => Some(decision.clone()),
+        _ => None,
+    });
+    let request = request.expect("permission_request");
+    let decision = decision.expect("permission_decision");
+    assert_eq!(decision.request_id, request.request_id);
+    assert_eq!(decision.decision, Decision::Deny);
+    assert_eq!(decision.by, "eval");
+}
+
+#[test]
+fn second_approval_answer_is_already_decided() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace();
+    let mut engine = Engine::start(
+        EngineConfig {
+            homes: homes(home.path()),
+            workspace: ws.path().to_path_buf(),
+            eval: false,
+            trusted: true,
+            overrides: Overrides::default(),
+            secrets: Vec::new(),
+        },
+        Box::new(FakeProvider::new(vec![])),
+        Box::new(SystemClock),
+        orchestre_core::provider_cancel(),
+    )
+    .unwrap();
+    let AskOutcome::Waiting { request_id } = engine
+        .ask_approval("fake-2", fake_action(), &mut |_| {})
+        .unwrap()
+    else {
+        panic!("expected a waiting approval");
+    };
+    let first = engine
+        .answer_approval(&request_id, Decision::Allow, Scope::Once, &mut |_| {})
+        .unwrap();
+    assert_eq!(first, AskOutcome::Allowed);
+    let second = engine.answer_approval(&request_id, Decision::Deny, Scope::Once, &mut |_| {});
+    assert_eq!(second, Err(AnswerError::AlreadyDecided));
 }
 
 #[test]
