@@ -58,6 +58,22 @@ pub fn child_env() -> Vec<(String, String)> {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
         );
         let temp = std::env::temp_dir();
+        // Without the prebuilt module cache, the first cmdlet analyzes every
+        // installed module and can run past the spawn timeout on windows-latest.
+        if let Some(cache) = std::env::var_os("PSModuleAnalysisCachePath") {
+            push_env(
+                &mut env,
+                "PSModuleAnalysisCachePath",
+                &cache.to_string_lossy(),
+            );
+        } else {
+            let cache = temp.join("orchestre-ps-module-cache");
+            push_env(
+                &mut env,
+                "PSModuleAnalysisCachePath",
+                &cache.to_string_lossy(),
+            );
+        }
         push_env(&mut env, "TEMP", &temp.to_string_lossy());
         push_env(&mut env, "TMP", &temp.to_string_lossy());
     }
