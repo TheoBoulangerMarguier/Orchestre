@@ -233,10 +233,9 @@ fn approved_push_fetch_and_pull_use_a_local_remote() {
     approve(&mut engine, &request_id);
     let pulled = engine.finish_git_action(&request_id).unwrap();
     assert_eq!(pulled.code, Some(0), "{}", pulled.stderr);
-    assert_eq!(
-        fs::read_to_string(repo.path().join("readme.txt")).unwrap(),
-        "from remote\n"
-    );
+    // Windows Git may check the file out with CRLF. The pull still has to land the new text.
+    let pulled_text = fs::read_to_string(repo.path().join("readme.txt")).unwrap();
+    assert_eq!(pulled_text.replace("\r\n", "\n"), "from remote\n");
 }
 
 #[test]
