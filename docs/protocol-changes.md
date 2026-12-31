@@ -31,7 +31,8 @@ Additions to the spec:
 
 `orchestre serve` speaks protocol 1.0.
 
-- On Windows it creates `\\.\pipe\orchestre-<user SID>` with a DACL for that user only, waits for a client, and exchanges frames on that pipe. Closing that client does not cancel a running turn. The same process waits for the next client, which can `attach` and replay durable events after `after_seq`. A second process cannot take the pipe name. This is not yet a daemon that starts on demand and exits when idle.
+- On Windows it creates `\\.\pipe\orchestre-<user SID>` with a DACL for that user only, waits for a client, and exchanges frames on that pipe. Closing that client does not cancel a running turn. The same process waits for the next client, which can `attach` and replay durable events after `after_seq`. A second process cannot take the pipe name.
+- `orchestre serve --ensure` starts that process in the background when the pipe is not already up. The process exits after 5 seconds with no client, no running turn, and no waiting approval. It does not reject a sandboxed client in this slice.
 - On Windows, if the pipe cannot be created, `orchestre serve` exits. It does not fall back to stdio.
 - If the pipe cannot be created, or on a platform without named pipes, it uses stdin and stdout and says so on stderr.
 - `orchestre serve --stdio` always uses stdin and stdout.

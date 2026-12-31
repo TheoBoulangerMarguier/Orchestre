@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Both tests start `orchestre serve`, which always creates the one user pipe.
+/// These tests start `orchestre serve`, which always creates the one user pipe.
 /// Cargo runs tests in parallel, so the second process would see the pipe busy.
 static USER_PIPE: Mutex<()> = Mutex::new(());
 
@@ -141,6 +141,306 @@ fn second_daemon_does_not_start() {
 
     drop(first);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_starts_the_daemon() {
+    let _pipe_guard = lock_user_pipe();
+    let home = tempfile_dir();
+    let ensured = Command::new(env!("CARGO_BIN_EXE_orchestre"))
+        .args(["serve", "--ensure", "--fake"])
+        .env("ORCHESTRE_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("ensure");
+    assert!(
+        ensured.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ensured.stderr)
+    );
+    let err = String::from_utf8_lossy(&ensured.stderr);
+    let pipe = err
+        .lines()
+        .find_map(|line| line.strip_prefix("protocol pipe "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert!(!pipe.is_empty(), "{err}");
+
+    let (mut stdin, mut stdout) = connect(&pipe);
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"ensure"}}}}"#
+    )
+    .unwrap();
+    let welcome = read_line(&mut stdout);
+    assert!(welcome.contains("\"type\":\"welcome\""), "{welcome}");
+    drop(stdin);
+    drop(stdout);
+
+    let again = Command::new(env!("CARGO_BIN_EXE_orchestre"))
+        .args(["serve", "--ensure", "--fake"])
+        .env("ORCHESTRE_HOME", &home)
+        .output()
+        .expect("ensure again");
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    wait_for_daemon_exit();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn idle_daemon_exits_when_nothing_is_running() {
+    let _pipe_guard = lock_user_pipe();
+    let home = tempfile_dir();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .env("ORCHESTRE_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let pipe = read_pipe_name(&mut stderr);
+    let (stdin, stdout) = connect(&pipe);
+    drop(stdin);
+    drop(stdout);
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "idle daemon exited {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("idle daemon stayed up");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = pipe;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn hanging_turn_keeps_the_daemon_after_disconnect() {
+    let _pipe_guard = lock_user_pipe();
+    let home = tempfile_dir();
+    let workspace = home.join("proj");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .env("ORCHESTRE_HOME", &home)
+            .env("ORCHESTRE_FAKE_HANG", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let pipe = read_pipe_name(&mut stderr);
+
+    let (mut stdin, mut stdout) = connect(&pipe);
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"hang"}}}}"#
+    )
+    .unwrap();
+    let welcome = read_line(&mut stdout);
+    assert!(welcome.contains("\"type\":\"welcome\""), "{welcome}");
+    let start = format!(
+        r#"{{"type":"start_session","data":{{"workspace":{},"eval":true,"trust":false}}}}"#,
+        serde_json::to_string(&workspace.to_string_lossy()).unwrap()
+    );
+    writeln!(stdin, "{start}").unwrap();
+    let _ = read_until(&mut stdout, "session_attached");
+    writeln!(
+        stdin,
+        r#"{{"type":"send_message","data":{{"text":"keep going"}}}}"#
+    )
+    .unwrap();
+    let _ = read_until(&mut stdout, "calling_model");
+    drop(stdin);
+    drop(stdout);
+
+    // Longer than the idle grace. The turn is still running, so the process stays.
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "daemon exited while a turn was running"
+    );
+
+    let (mut stdin, mut stdout) = connect(&pipe);
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"hang-2"}}}}"#
+    )
+    .unwrap();
+    let welcome = read_line(&mut stdout);
+    assert!(welcome.contains("\"type\":\"welcome\""), "{welcome}");
+    writeln!(stdin, r#"{{"type":"cancel"}}"#).unwrap();
+    let ended = read_until(&mut stdout, "turn_ended");
+    assert!(ended.contains("turn_ended"), "{ended}");
+    drop(stdin);
+    drop(stdout);
+    drop(child);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn waiting_approval_keeps_the_daemon_after_disconnect() {
+    let _pipe_guard = lock_user_pipe();
+    let home = tempfile_dir();
+    let workspace = git_repo(&home);
+
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .env("ORCHESTRE_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let pipe = read_pipe_name(&mut stderr);
+
+    let (mut stdin, mut stdout) = connect(&pipe);
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"approval"}}}}"#
+    )
+    .unwrap();
+    let welcome = read_line(&mut stdout);
+    assert!(welcome.contains("\"type\":\"welcome\""), "{welcome}");
+    let start = format!(
+        r#"{{"type":"start_session","data":{{"workspace":{},"eval":false,"trust":false}}}}"#,
+        serde_json::to_string(&workspace.to_string_lossy()).unwrap()
+    );
+    writeln!(stdin, "{start}").unwrap();
+    let _ = read_until(&mut stdout, "session_attached");
+    writeln!(
+        stdin,
+        r#"{{"type":"git_action","data":{{"op":"commit","message":"wait"}}}}"#
+    )
+    .unwrap();
+    let request = read_until(&mut stdout, "permission_request");
+    let request_id = request
+        .split("\"request_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("request id")
+        .to_string();
+    drop(stdin);
+    drop(stdout);
+
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "daemon exited while an approval was waiting"
+    );
+
+    let (mut stdin, mut stdout) = connect(&pipe);
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"approval-2"}}}}"#
+    )
+    .unwrap();
+    let welcome = read_line(&mut stdout);
+    assert!(welcome.contains("\"type\":\"welcome\""), "{welcome}");
+    writeln!(
+        stdin,
+        r#"{{"type":"answer","data":{{"request_id":"{request_id}","decision":"deny","scope":"once"}}}}"#
+    )
+    .unwrap();
+    let decided = read_until(&mut stdout, "permission_decision");
+    assert!(decided.contains("permission_decision"), "{decided}");
+    drop(stdin);
+    drop(stdout);
+    drop(child);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Opening the pipe would reconnect and reset the idle timer. A second `serve`
+/// can create the pipe only after the previous daemon has exited.
+fn wait_for_daemon_exit() {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let mut probe = Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("probe");
+        std::thread::sleep(Duration::from_millis(400));
+        match probe.try_wait().unwrap() {
+            Some(_) => {
+                if Instant::now() >= deadline {
+                    panic!("daemon pipe stayed up");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None => {
+                let _ = probe.kill();
+                let _ = probe.wait();
+                return;
+            }
+        }
+    }
+}
+
+fn git_repo(home: &std::path::Path) -> std::path::PathBuf {
+    let workspace = home.join("proj");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for args in [
+        ["init", "-q"].as_slice(),
+        ["config", "user.name", "Test"].as_slice(),
+        ["config", "user.email", "test@example.com"].as_slice(),
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    std::fs::write(workspace.join("readme.txt"), "one\n").unwrap();
+    for args in [
+        ["add", "readme.txt"].as_slice(),
+        ["commit", "-q", "-m", "seed"].as_slice(),
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    std::fs::write(workspace.join("readme.txt"), "two\n").unwrap();
+    let status = Command::new("git")
+        .args(["add", "readme.txt"])
+        .current_dir(&workspace)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    workspace
 }
 
 fn connect(pipe: &str) -> (std::fs::File, BufReader<std::fs::File>) {

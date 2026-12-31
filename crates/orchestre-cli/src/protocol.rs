@@ -50,6 +50,17 @@ impl ServeState {
             self.running.store(false, Ordering::SeqCst);
         }
     }
+
+    /// A turn is running, or an approval is waiting for an answer.
+    pub fn busy(&mut self) -> bool {
+        self.reclaim();
+        if self.running.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.approval_waiting())
+    }
 }
 
 pub fn serve_stdio(fake: bool) -> i32 {
