@@ -185,14 +185,16 @@ fn walk_no_links(root: &Path, rel: &str) -> Result<(), ToolError> {
 }
 
 fn refuse_project_folder(root: &Path) -> Result<(), ToolError> {
-    let text = root.to_string_lossy();
-    if text.starts_with("\\\\") {
+    // `canonicalize` on Windows returns a verbatim path (`\\?\C:\...`). That
+    // prefix is local. Only UNC and `\\?\UNC\` are network project folders.
+    let local = local_path(root);
+    if is_network_path(root) {
         return Err(ToolError::denied(
             "outside_project",
             "a network path cannot be a project folder",
         ));
     }
-    if is_drive_root(root) {
+    if is_drive_root(&local) {
         return Err(ToolError::error(
             "bad_path",
             "a drive root cannot be a project folder",
@@ -200,22 +202,19 @@ fn refuse_project_folder(root: &Path) -> Result<(), ToolError> {
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         let home = PathBuf::from(home);
-        if let Ok(home) = std::fs::canonicalize(&home)
-            && (root == home || is_parent_of(root, &home))
-        {
-            return Err(ToolError::error(
-                "bad_path",
-                "the user profile cannot be a project folder",
-            ));
+        if let Ok(home) = std::fs::canonicalize(&home) {
+            let home = local_path(&home);
+            if local == home || is_parent_of(&local, &home) {
+                return Err(ToolError::error(
+                    "bad_path",
+                    "the user profile cannot be a project folder",
+                ));
+            }
         }
     }
     for blocked in blocked_roots() {
-        if path_is_within(root, &blocked)
-            || path_is_within(&blocked, root) && blocked.starts_with(root)
-        {
-            // Inside Windows / Program Files / ProgramData, or around Orchestre folders.
-        }
-        if path_is_within(root, &blocked) {
+        let blocked = local_path(&blocked);
+        if path_is_within(&local, &blocked) {
             return Err(ToolError::error(
                 "bad_path",
                 "that folder cannot be a project folder",
@@ -224,7 +223,8 @@ fn refuse_project_folder(root: &Path) -> Result<(), ToolError> {
     }
     let homes = orchestre_win::default_homes();
     for own in [homes.roaming, homes.local] {
-        if path_is_within(root, &own) || (own.exists() && path_is_within(&own, root)) {
+        let own = local_path(&own);
+        if path_is_within(&local, &own) || (own.exists() && path_is_within(&own, &local)) {
             return Err(ToolError::error(
                 "bad_path",
                 "Orchestre's own folders cannot be a project folder",
@@ -232,6 +232,30 @@ fn refuse_project_folder(root: &Path) -> Result<(), ToolError> {
         }
     }
     Ok(())
+}
+
+/// True for UNC paths and the verbatim UNC form. A local verbatim path is not
+/// a network path: Windows `canonicalize` returns `\\?\C:\...`.
+fn is_network_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let upper = text.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix(r"\\?\") {
+        return rest.starts_with(r"UNC\");
+    }
+    upper.starts_with(r"\\") && !upper.starts_with(r"\\.\")
+}
+
+/// Drop a local verbatim prefix so folder checks compare the same form.
+/// `\\?\C:\Windows` becomes `C:\Windows`. UNC and volume-GUID paths stay.
+fn local_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn is_parent_of(parent: &Path, child: &Path) -> bool {
@@ -275,5 +299,20 @@ fn map_path_err(err: PathError) -> ToolError {
             ToolError::error("read_only", "the file cannot be opened for writing")
         }
         PathError::Io(_) => ToolError::error("io", "the file could not be opened"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_verbatim_path_is_not_a_network_folder() {
+        assert!(!is_network_path(Path::new(
+            r"\\?\C:\Users\runner\Temp\proj"
+        )));
+        assert!(!is_network_path(Path::new(r"C:\Users\runner\Temp\proj")));
+        assert!(is_network_path(Path::new(r"\\server\share\proj")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\server\share\proj")));
     }
 }

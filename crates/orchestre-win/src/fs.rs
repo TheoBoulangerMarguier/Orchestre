@@ -254,14 +254,20 @@ fn windows_identity(file: &File) -> Result<FileIdentity, PathError> {
     if ok == 0 {
         return Err(PathError::Io(io::Error::last_os_error()));
     }
-    let mut buf = vec![0u16; 1024];
-    let len = unsafe {
-        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID)
+    let mut buf = vec![0u16; 512];
+    let final_path = loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID)
+        };
+        if len == 0 {
+            return Err(PathError::Io(io::Error::last_os_error()));
+        }
+        // A short buffer returns the required size, including the trailing NUL.
+        if (len as usize) < buf.len() {
+            break PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        buf.resize(len as usize + 1, 0);
     };
-    if len == 0 {
-        return Err(PathError::Io(io::Error::last_os_error()));
-    }
-    let final_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
     Ok(FileIdentity {
         final_path,
         nlink: info.nNumberOfLinks as u64,
