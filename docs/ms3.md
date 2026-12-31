@@ -5,3 +5,5 @@ SP1 has not passed. This milestone may build the spawn path, output filters and 
 No model-driven shell ships until SP1 passes or the user chooses a weaker promise. The session tool list is unchanged.
 
 The spawn path starts every child with a cleared environment and a short allowlist. Cancel ends the Job Object tree on Windows. That is process cleanup, not the two-account sandbox.
+
+Approvals are recorded in the session log. Each request is bound to a hash of the stripped action. The first answer wins. Eval mode denies every request and writes `by: eval`. Command classification is local and does not run a command. The model still has no shell tool.
