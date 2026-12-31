@@ -132,14 +132,34 @@ fn resolve_path(project: &Project, target: &str) -> Result<(String, bool), Strin
         return Err("the path is outside the workspace".into());
     }
     let path = Path::new(target);
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project.root.join(target)
-    };
-    let outside = !joined.starts_with(&project.root);
-    // An outside path is still resolved so the approval can name it. The launch is refused later.
-    Ok((joined.to_string_lossy().into_owned(), outside))
+    if path.is_absolute() {
+        let outside = !path.starts_with(&project.root) && !path.starts_with(&project.final_root);
+        if outside {
+            // An outside path is named so the later refusal can say so. It is not opened.
+            return Ok((path.to_string_lossy().into_owned(), true));
+        }
+        let rel = path
+            .strip_prefix(&project.root)
+            .or_else(|_| path.strip_prefix(&project.final_root))
+            .map_err(|_| "the path is outside the workspace".to_string())?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        return confined_target(project, &rel);
+    }
+    confined_target(project, target)
+}
+
+fn confined_target(project: &Project, rel: &str) -> Result<(String, bool), String> {
+    let (opened, _) = project
+        .resolve(
+            rel,
+            crate::paths::Access::Read,
+            orchestre_win::OpenKind::Read,
+        )
+        .map_err(|err| err.message)?;
+    Ok((
+        opened.identity.final_path.to_string_lossy().into_owned(),
+        false,
+    ))
 }
 
 fn refuse_active_target(target: &str) -> Result<(), String> {
@@ -158,8 +178,10 @@ fn refuse_active_target(target: &str) -> Result<(), String> {
 pub fn start_app(exe: &str, args: &[String]) -> Result<u32, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    for key in ["ANTHROPIC_API_KEY", "ORCHESTRE_API_KEY", "OPENAI_API_KEY"] {
-        cmd.env_remove(key);
+    // The launched app is not sandboxed. It still does not inherit the parent environment.
+    cmd.env_clear();
+    for (key, value) in launch_env() {
+        cmd.env(key, value);
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     Ok(child.id())
@@ -167,6 +189,22 @@ pub fn start_app(exe: &str, args: &[String]) -> Result<u32, String> {
 
 pub fn registry_path(roaming: &Path) -> PathBuf {
     roaming.join("apps.toml")
+}
+
+/// Environment passed to a launched app. Parent variables are not copied.
+pub fn launch_env() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    #[cfg(windows)]
+    {
+        env.push(("SystemRoot".into(), r"C:\Windows".into()));
+        env.push(("windir".into(), r"C:\Windows".into()));
+        env.push(("PATH".into(), r"C:\Windows\System32;C:\Windows".into()));
+    }
+    #[cfg(not(windows))]
+    {
+        env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    }
+    env
 }
 
 #[cfg(test)]

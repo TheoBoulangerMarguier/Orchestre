@@ -2,7 +2,7 @@
 
 MCP servers start as names and one-line descriptions. The tool list is sorted and frozen at session start.
 
-When the model supports deferred loading, local servers are listed at session start and their schemas are declared with `defer_loading`. A tool search tool stays loaded. Using a tool does not change the tool-list bytes. When the model does not support deferred loading, the schema is appended as a message and the call goes through `mcp_dispatch`, declared at session start. The dispatcher checks arguments. The approval title shows the real tool name.
+Session start reads names and one-line descriptions from config. It does not start a local server, run `initialize`, or call `tools/list`. That holds in an untrusted folder and in eval. After approval, `mcp_load` starts the server and the schema is appended as a message. The call goes through `mcp_dispatch`. The tool list does not change. The dispatcher checks arguments. A session grant is bound to those arguments. The approval title shows the real tool name.
 
 A local MCP server starts on the existing spawn path, with a cleared environment. A server marked as needing network stays undecided and is not started. MCP config must not contain secrets. Eval mode denies MCP calls. The model still has no shell and no git tool.
 

@@ -29,9 +29,31 @@ pub struct SessionLog {
     _lock: FileLock,
 }
 
+/// A session id is one folder name. `..`, separators and absolute paths are refused
+/// before the id is joined to the sessions folder.
+pub fn session_id_ok(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 || id == "." || id == ".." {
+        return false;
+    }
+    if id.contains('/') || id.contains('\\') || id.contains(':') {
+        return false;
+    }
+    id.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+        && !id.ends_with('.')
+        && !id.ends_with(' ')
+}
+
+fn session_dir(root: &Path, id: &str) -> Result<PathBuf, LogError> {
+    if !session_id_ok(id) {
+        return Err(LogError::Message("session id is not allowed".into()));
+    }
+    Ok(root.join(id))
+}
+
 impl SessionLog {
     pub fn create(sessions_root: &Path, session_id: &str) -> Result<Self, LogError> {
-        let dir = sessions_root.join(session_id);
+        let dir = session_dir(sessions_root, session_id)?;
         fs::create_dir_all(dir.join("blobs"))?;
         let lock = try_lock_exclusive(&dir.join("write.lock"))
             .map_err(|e| LogError::Message(e.to_string()))?;
@@ -51,7 +73,7 @@ impl SessionLog {
     }
 
     pub fn open_for_resume(sessions_root: &Path, session_id: &str) -> Result<Self, LogError> {
-        let dir = sessions_root.join(session_id);
+        let dir = session_dir(sessions_root, session_id)?;
         if !dir.join("events.jsonl").exists() {
             return Err(LogError::Message(format!("unknown session {session_id}")));
         }
@@ -319,8 +341,9 @@ pub fn list_sessions(root: &Path) -> Vec<String> {
     let mut ids = Vec::new();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
-            if entry.path().join("events.jsonl").exists()
-                && let Some(name) = entry.file_name().to_str()
+            if let Some(name) = entry.file_name().to_str()
+                && session_id_ok(name)
+                && entry.path().join("events.jsonl").exists()
             {
                 ids.push(name.to_string());
             }
@@ -331,7 +354,7 @@ pub fn list_sessions(root: &Path) -> Vec<String> {
 }
 
 pub fn delete_session(root: &Path, id: &str) -> Result<(), LogError> {
-    let dir = root.join(id);
+    let dir = session_dir(root, id)?;
     if dir.join("write.lock").exists() && try_lock_exclusive(&dir.join("write.lock")).is_err() {
         return Err(LogError::Message(format!("session {id} is open")));
     }

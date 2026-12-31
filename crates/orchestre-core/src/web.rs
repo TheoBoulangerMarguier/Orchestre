@@ -107,6 +107,11 @@ fn ipv6_blocked(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_blocked(v4);
     }
+    if let Some(v4) = translated_ipv4(ip)
+        && ipv4_blocked(v4)
+    {
+        return true;
+    }
     let s = ip.segments();
     ip.is_loopback()
         || ip.is_unspecified()
@@ -115,6 +120,27 @@ fn ipv6_blocked(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfe80
         // Documentation prefix 2001:db8::/32.
         || (s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
+/// IPv4 embedded in NAT64, 6to4, or Teredo. A blocked embedded address is refused.
+fn translated_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    let o = ip.octets();
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    if s[0] == 0x2001 && s[1] == 0 {
+        return Some(Ipv4Addr::new(
+            o[12] ^ 0xff,
+            o[13] ^ 0xff,
+            o[14] ^ 0xff,
+            o[15] ^ 0xff,
+        ));
+    }
+    None
 }
 
 #[derive(Debug, Clone)]

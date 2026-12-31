@@ -93,6 +93,9 @@ enum Commands {
     /// Local MCP fixture for tests. Speaks stdio and needs no network.
     #[command(hide = true)]
     McpFixture,
+    /// Write whether a probe environment variable reached this process.
+    #[command(hide = true)]
+    LaunchEnvProbe { path: PathBuf },
     /// Print the cached public benchmark tables.
     Benchmarks,
     /// Correlate existing session traces. Does not call a model.
@@ -153,6 +156,7 @@ fn main() {
         } => serve(stdio, ensure, fake),
         Commands::WebHelper => web_helper(),
         Commands::McpFixture => mcp_fixture(),
+        Commands::LaunchEnvProbe { path } => launch_env_probe(&path),
         Commands::Benchmarks => {
             print!("{}", orchestre_core::cached_tables());
             0
@@ -188,6 +192,15 @@ fn correlate_cmd(sessions: Option<PathBuf>, budget_usd: f64, max_sessions: usize
 
 fn mcp_fixture() -> i32 {
     orchestre_core::mcp_fixture_stdio()
+}
+
+fn launch_env_probe(path: &PathBuf) -> i32 {
+    let leaked = std::env::var_os("ORCHESTRE_LAUNCH_PROBE").is_some();
+    let text = if leaked { "leaked" } else { "clean" };
+    if std::fs::write(path, text).is_err() {
+        return 1;
+    }
+    0
 }
 
 fn web_helper() -> i32 {
@@ -624,10 +637,9 @@ fn key(cmd: KeyCmd) -> i32 {
         KeyCmd::Set => {
             eprint!("API key: ");
             let _ = io::stderr().flush();
-            let mut line = String::new();
-            if io::stdin().read_line(&mut line).is_err() {
+            let Ok(line) = orchestre_win::read_hidden_line() else {
                 return 2;
-            }
+            };
             let key = line.trim();
             if key.is_empty() {
                 eprintln!("no key entered");

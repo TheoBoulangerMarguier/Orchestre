@@ -12,6 +12,7 @@ pub mod job;
 mod lock;
 mod names;
 mod pipe;
+mod secret;
 pub mod spawn;
 
 pub use confine::{process_in_appcontainer, run_fetch_helper};
@@ -28,6 +29,7 @@ pub use job::{Job, JobError, ProcessProbe};
 pub use lock::{FileLock, LockError, try_lock_exclusive};
 pub use names::{is_reserved_device, name_has_forbidden_chars, name_trailing_dot_or_space};
 pub use pipe::{PipeServer, PipeStream, listen_pipe, pipe_name, pipe_ready, serve_pipe};
+pub use secret::read_hidden_line;
 pub use spawn::{
     HeldChild, SpawnError, SpawnOutput, SpawnRequest, child_env, mcp_frame, run_child, spawn_held,
 };

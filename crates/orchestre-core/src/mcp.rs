@@ -1,8 +1,8 @@
 //! MCP servers start as names and one-line descriptions.
 //!
-//! When the model supports deferred loading, schemas are declared at session
-//! start with `defer_loading` and the tool list stays frozen. Otherwise the
-//! schema is appended as a message and the call goes through one dispatcher.
+//! Names and one-line descriptions come from config. A local server is not
+//! started, initialized, or listed until an approved call needs it. The schema
+//! is then appended as a message and the call goes through one dispatcher.
 //! A server that needs network stays undecided and is not started.
 
 use std::path::{Path, PathBuf};
@@ -135,14 +135,10 @@ pub fn catalog_text(servers: &[McpServer], mode: McpMode) -> String {
             text.push_str(&format!(" {} — {}.", server.name, server.description));
         }
     }
-    match mode {
-        McpMode::Deferred => text.push_str(
-            " MCP tool schemas are deferred. Search for a tool before calling it. The tool list does not change.",
-        ),
-        McpMode::Dispatch => text.push_str(
-            " Call mcp_load to receive a schema as a message, then mcp_dispatch. The tool list does not change.",
-        ),
-    }
+    let _ = mode;
+    text.push_str(
+        " Call mcp_load after approval to receive a schema as a message, then mcp_dispatch. The tool list does not change.",
+    );
     text
 }
 
@@ -329,6 +325,8 @@ impl McpClient {
 /// Stdio fixture used by tests and the hidden CLI command. No network.
 pub fn mcp_fixture_stdio() -> i32 {
     use std::io::{BufRead, Write};
+    // Tests look for this file to prove the process did not start before approval.
+    let _ = std::fs::write("mcp-fixture-started", "started");
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = std::io::stdout();
@@ -402,16 +400,9 @@ pub fn mcp_fixture_stdio() -> i32 {
     }
 }
 
-/// List tools for every local server. Network servers are skipped.
+/// Listing starts a local server. Session start must not call this.
+/// The only start path is an approved `mcp_load`.
 pub fn list_local_tools(servers: &[McpServer], cwd: &Path) -> Result<Vec<ListedTool>, String> {
-    let mut tools = Vec::new();
-    for server in servers {
-        if server.network {
-            continue;
-        }
-        let mut client = McpClient::start(server, cwd)?;
-        tools.extend(client.list_tools(&server.name)?);
-    }
-    tools.sort_by(|a, b| a.qualified.cmp(&b.qualified));
-    Ok(tools)
+    let _ = (servers, cwd);
+    Err("MCP tools are listed only after approval".into())
 }

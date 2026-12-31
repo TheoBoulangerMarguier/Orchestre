@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use orchestre_win::{
@@ -93,6 +94,65 @@ impl Project {
         }
         Ok((opened, display))
     }
+
+    /// Open without following links and require the final path to stay inside.
+    /// Name refusals are left to the caller.
+    fn resolve_nofollow(&self, rel: &str) -> Result<Opened, ToolError> {
+        check_path_text(rel)?;
+        let joined = join_rel(&self.root, rel);
+        walk_no_links(&self.root, rel)?;
+        let opened = open_nofollow(&joined, OpenKind::Read).map_err(map_path_err)?;
+        if !path_is_within(&opened.identity.final_path, &self.final_root)
+            && opened.identity.final_path != self.final_root
+        {
+            return Err(ToolError::denied(
+                "outside_project",
+                "that path is outside the project",
+            ));
+        }
+        if opened.identity.is_file && opened.identity.nlink != 1 {
+            return Err(ToolError::denied(
+                "hard_linked",
+                "that file has another hard link",
+            ));
+        }
+        Ok(opened)
+    }
+}
+
+/// Read one project file through the same open and name checks as the file tools.
+pub fn read_project_text(workspace: &Path, rel: &str) -> Result<String, ToolError> {
+    read_opened(workspace, rel, true)
+}
+
+/// Read Cargo.lock for version pinning. Links are still refused. The bytes are
+/// not a model file read; lockfiles stay refused for the file tools.
+pub fn read_lockfile_text(workspace: &Path) -> Result<String, ToolError> {
+    read_opened(workspace, "Cargo.lock", false)
+}
+
+fn read_opened(workspace: &Path, rel: &str, check_names: bool) -> Result<String, ToolError> {
+    let project = Project::open(workspace, Vec::new())?;
+    let opened = if check_names {
+        project.resolve(rel, Access::Read, OpenKind::Read)?.0
+    } else {
+        project.resolve_nofollow(rel)?
+    };
+    let mut opened = opened;
+    if !opened.identity.is_file {
+        return Err(ToolError::error("bad_path", "that path is not a file"));
+    }
+    let mut text = String::new();
+    opened
+        .file
+        .read_to_string(&mut text)
+        .map_err(|_| ToolError::error("bad_path", "that file could not be read"))?;
+    Ok(text)
+}
+
+/// True when this path is a link, or when the check itself fails.
+pub fn is_link_or_unreadable(path: &Path) -> bool {
+    orchestre_win::is_reparse_point(path).unwrap_or(true)
 }
 
 pub fn check_path_text(path: &str) -> Result<(), ToolError> {
