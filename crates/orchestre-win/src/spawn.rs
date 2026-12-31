@@ -5,10 +5,11 @@
 //! placed in a Job Object so cancel can end the tree. This is not the SP1
 //! sandbox: it does not switch accounts, block the network, or fence reads.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::job::{Job, JobError};
@@ -185,6 +186,154 @@ fn join_pipe(thread: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
     thread
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default()
+}
+
+/// A child that stays up for a stdio conversation. Same cleared environment and job as `run_child`.
+pub struct HeldChild {
+    child: Child,
+    job: Job,
+    stdin: Option<ChildStdin>,
+    frames: Receiver<Result<Vec<u8>, String>>,
+}
+
+/// Start `program` and leave its pipes open. The caller speaks the protocol.
+pub fn spawn_held(program: &Path, args: &[String], cwd: &Path) -> Result<HeldChild, SpawnError> {
+    let job = Job::create()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in child_env() {
+        cmd.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc_setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let _ = job.assign_pid(child.id());
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    if let Some(stderr) = child.stderr.take() {
+        // Drain stderr so a noisy server cannot fill the pipe and stall.
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+        });
+    }
+    let (tx, frames) = mpsc::channel();
+    if let Some(stdout) = stdout {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(Some(frame)) => {
+                        if tx.send(Ok(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    Ok(HeldChild {
+        child,
+        job,
+        stdin,
+        frames,
+    })
+}
+
+impl HeldChild {
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), SpawnError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| SpawnError::Io(std::io::Error::other("server stdin is closed")))?;
+        stdin.write_all(bytes)?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn read_frame(&self, timeout: Duration) -> Result<Vec<u8>, SpawnError> {
+        match self.frames.recv_timeout(timeout) {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(err)) => Err(SpawnError::Io(std::io::Error::other(err))),
+            Err(_) => {
+                let _ = self.job.terminate();
+                Err(SpawnError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the MCP server did not answer",
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for HeldChild {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.job.terminate();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Read one MCP stdio frame. Content-Length is preferred; a single JSON line is accepted.
+fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
+    let mut header = String::new();
+    let read = reader.read_line(&mut header).map_err(|e| e.to_string())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let trimmed = header.trim_end_matches(['\r', '\n']);
+    if let Some(len) = trimmed.strip_prefix("Content-Length:") {
+        let len: usize = len
+            .trim()
+            .parse()
+            .map_err(|_| "bad Content-Length".to_string())?;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("MCP frame ended in the header".into());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        return Ok(Some(body));
+    }
+    if trimmed.starts_with('{') {
+        return Ok(Some(trimmed.as_bytes().to_vec()));
+    }
+    Err("MCP frame was not Content-Length or JSON".into())
+}
+
+/// Write one MCP stdio frame with a Content-Length header.
+pub fn mcp_frame(body: &[u8]) -> Vec<u8> {
+    let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    out.extend_from_slice(body);
+    out
 }
 
 #[cfg(unix)]

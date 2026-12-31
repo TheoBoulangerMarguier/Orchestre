@@ -18,12 +18,18 @@ pub enum JobError {
 }
 
 /// A kill-on-close job. Dropping it ends every process still inside.
+///
+/// The Windows handle is owned by this value. Moving that owner to the session
+/// worker is safe: the handle is not shared, and Drop closes it once.
 pub struct Job {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(not(windows))]
     group: Mutex<Option<i32>>,
 }
+
+#[cfg(windows)]
+unsafe impl Send for Job {}
 
 /// Enough state to see whether a started child is still alive.
 pub struct ProcessProbe {

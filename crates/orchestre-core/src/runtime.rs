@@ -20,9 +20,14 @@ use crate::config::{self, Config};
 use crate::git::{self, GitOutput, GitRequest};
 use crate::hash::sha256_hex;
 use crate::launch::{load_registry, registry_path, resolve_launch, start_app};
+use crate::mcp::{
+    ListedTool, McpClient, McpMode, McpServer, catalog_text, deferred_tool_schemas,
+    dispatch_tool_schemas, list_local_tools, load_servers, mode_for_model,
+    registry_path as mcp_registry_path, validate_arguments,
+};
 use crate::paths::Project;
 use crate::prices;
-use crate::prompt::{Prefix, build_prefix_for, build_request, request_bytes};
+use crate::prompt::{Prefix, build_prefix_mcp, build_request, request_bytes};
 use crate::provider::{
     API_VERSION, CallFailure, Provider, Retry, StreamOk, Wait, retry_decision, wait_for,
 };
@@ -127,6 +132,10 @@ pub struct Engine {
     approvals: ApprovalBook,
     pending_tool: Option<(String, String, String)>,
     paused_rest: Vec<(String, String, String)>,
+    mcp_servers: Vec<McpServer>,
+    mcp_mode: McpMode,
+    mcp_tools: Vec<ListedTool>,
+    mcp_clients: std::collections::HashMap<String, McpClient>,
     _workspace_lock: orchestre_win::FileLock,
 }
 
@@ -191,7 +200,22 @@ impl Engine {
         } else {
             None
         };
-        let prefix = build_prefix_for(instructions.as_deref(), config.web, config.launch);
+        let mcp_servers = load_servers(&mcp_registry_path(&cfg.homes.roaming))?;
+        let mcp_mode = mode_for_model(&config.model);
+        let mcp_tools = if mcp_mode == McpMode::Deferred && !mcp_servers.is_empty() {
+            list_local_tools(&mcp_servers, &cfg.workspace)?
+        } else {
+            Vec::new()
+        };
+        let catalog = catalog_text(&mcp_servers, mcp_mode);
+        let extra = mcp_extra_tools(mcp_mode, &mcp_servers, &mcp_tools);
+        let prefix = build_prefix_mcp(
+            instructions.as_deref(),
+            config.web,
+            config.launch,
+            &catalog,
+            &extra,
+        );
         let session_id = new_session_id(clock.as_ref());
         let mut log = SessionLog::create(&cfg.homes.sessions_dir(), &session_id)
             .map_err(|e| e.to_string())?;
@@ -255,6 +279,10 @@ impl Engine {
             approvals: ApprovalBook::default(),
             pending_tool: None,
             paused_rest: Vec::new(),
+            mcp_servers,
+            mcp_mode,
+            mcp_tools,
+            mcp_clients: std::collections::HashMap::new(),
             _workspace_lock: workspace_lock,
         };
         engine.record_git_status(&mut |_| {})?;
@@ -293,6 +321,9 @@ impl Engine {
             .read_blob(&started.prefix_blob)
             .map_err(|e| e.to_string())?;
         let prefix = Prefix::from_blob(&prefix_bytes).map_err(|e| e.to_string())?;
+        let mcp_servers = load_servers(&mcp_registry_path(&homes.roaming)).unwrap_or_default();
+        let mcp_mode = mode_for_model(&started.model);
+        let mcp_tools = tools_from_prefix(&prefix);
         let workspace = PathBuf::from(&started.workspace);
         let lock_name = workspace_lock_name(&workspace);
         let workspace_lock = try_lock_exclusive(&homes.locks_dir().join(lock_name))
@@ -343,10 +374,15 @@ impl Engine {
             approvals,
             pending_tool: None,
             paused_rest: Vec::new(),
+            mcp_servers,
+            mcp_mode,
+            mcp_tools,
+            mcp_clients: std::collections::HashMap::new(),
             _workspace_lock: workspace_lock,
         };
         engine.recompute();
         engine.restore_pending();
+        engine.restore_mcp_tools();
         engine.record_git_status(&mut |_| {})?;
         Ok(engine)
     }
@@ -1000,7 +1036,7 @@ impl Engine {
                     denied: false,
                     file_change: None,
                 }
-            } else if matches!(name.as_str(), "web_search" | "web_fetch" | "launch_app") {
+            } else if is_gated_tool(&name) {
                 if !self.prefix.has_tool(&name) {
                     crate::tools::ToolOutput {
                         text: format!("error: bad_path: unknown tool {name}"),
@@ -1019,6 +1055,8 @@ impl Engine {
                         }
                     }
                 }
+            } else if matches!(name.as_str(), "doc_search" | "doc_lookup") {
+                self.run_doc_tool(&name, &input)
             } else if !matches!(name.as_str(), "read" | "grep" | "glob" | "apply_patch") {
                 crate::tools::ToolOutput {
                     text: format!("error: bad_path: unknown tool {name}"),
@@ -1376,8 +1414,8 @@ impl Engine {
                 Event::ToolStarted(tool)
                     if matches!(
                         tool.name.as_str(),
-                        "web_search" | "web_fetch" | "launch_app"
-                    ) =>
+                        "web_search" | "web_fetch" | "launch_app" | "mcp_load" | "mcp_dispatch"
+                    ) || tool.name.starts_with("mcp__") =>
                 {
                     open = Some((
                         tool.tool_use_id.clone(),
@@ -1558,6 +1596,8 @@ impl Engine {
                     ],
                 })
             }
+            "mcp_load" | "mcp_dispatch" => self.mcp_action(name, input),
+            name if name.starts_with("mcp__") => self.mcp_action(name, input),
             "launch_app" => {
                 let registry = load_registry(&registry_path(&self.homes.roaming))
                     .map_err(|e| format!("error: bad_path: {e}"))?;
@@ -1589,6 +1629,9 @@ impl Engine {
         let result = match name {
             "web_search" => search_fixture(input["query"].as_str().unwrap_or("")),
             "web_fetch" => self.fetch_through_helper(input["url"].as_str().unwrap_or("")),
+            "mcp_load" => self.run_mcp_load(input),
+            "mcp_dispatch" => self.run_mcp_dispatch(input),
+            name if name.starts_with("mcp__") => self.run_mcp_qualified(name, input),
             "launch_app" => {
                 let registry = load_registry(&registry_path(&self.homes.roaming))?;
                 let resolved = resolve_launch(&registry, &self.project, input)?;
@@ -1651,6 +1694,242 @@ impl Engine {
         };
         let _ = self.log.write_blob(page.body.as_bytes());
         Ok(tool_text(&page))
+    }
+
+    fn run_doc_tool(&self, name: &str, input: &serde_json::Value) -> crate::tools::ToolOutput {
+        let result = if name == "doc_search" {
+            let query = input["query"].as_str().unwrap_or("");
+            let krate = input["crate"].as_str();
+            let limit = input["limit"].as_u64().unwrap_or(8) as usize;
+            crate::docs::search(&self.project.root, &self.homes.local, query, krate, limit)
+        } else {
+            crate::docs::lookup(
+                &self.project.root,
+                &self.homes.local,
+                input["id"].as_str().unwrap_or(""),
+            )
+        };
+        match result {
+            Ok(text) => crate::tools::ToolOutput {
+                text,
+                status_ok: true,
+                denied: false,
+                file_change: None,
+            },
+            Err(text) => crate::tools::ToolOutput {
+                text,
+                status_ok: false,
+                denied: false,
+                file_change: None,
+            },
+        }
+    }
+
+    fn mcp_action(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Result<PermissionAction, String> {
+        let (server, tool, arguments) = self.resolve_mcp_call(name, input)?;
+        if self
+            .mcp_servers
+            .iter()
+            .any(|item| item.name == server && item.network)
+        {
+            return Err(
+                "error: denied: a server that needs network stays undecided and was not started"
+                    .into(),
+            );
+        }
+        if name != "mcp_load" {
+            let schema = self
+                .mcp_tools
+                .iter()
+                .find(|item| item.server == server && item.name == tool)
+                .map(|item| item.schema.clone())
+                .ok_or_else(|| {
+                    format!("error: bad_path: load {server}/{tool} before calling it")
+                })?;
+            validate_arguments(&schema, &arguments)?;
+        }
+        let real = if name == "mcp_load" {
+            format!("{server} schema")
+        } else {
+            format!("{server}/{tool}")
+        };
+        Ok(PermissionAction {
+            kind: ActionKind::Mcp,
+            title: format!("MCP {real}"),
+            program: self
+                .mcp_servers
+                .iter()
+                .find(|item| item.name == server)
+                .map(|item| item.command.to_string_lossy().into_owned()),
+            args: vec![real],
+            cwd: Some(self.project.root.to_string_lossy().into_owned()),
+            url: None,
+            warnings: vec![
+                "The real MCP tool name is shown. A local server uses the existing spawn path. A server that needs network stays undecided.".into(),
+            ],
+        })
+    }
+
+    fn resolve_mcp_call(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Result<(String, String, serde_json::Value), String> {
+        if name == "mcp_load" {
+            let server = input["server"].as_str().unwrap_or("").to_string();
+            if server.is_empty() {
+                return Err("error: bad_path: mcp_load needs a server".into());
+            }
+            return Ok((server, String::new(), serde_json::json!({})));
+        }
+        if name == "mcp_dispatch" {
+            let server = input["server"].as_str().unwrap_or("").to_string();
+            let tool = input["tool"].as_str().unwrap_or("").to_string();
+            let arguments = input
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            if server.is_empty() || tool.is_empty() {
+                return Err("error: bad_path: mcp_dispatch needs server and tool".into());
+            }
+            return Ok((server, tool, arguments));
+        }
+        let rest = name.strip_prefix("mcp__").unwrap_or(name);
+        let Some((server, tool)) = rest.split_once("__") else {
+            return Err("error: bad_path: MCP tool name is not server and tool".into());
+        };
+        Ok((server.to_string(), tool.to_string(), input.clone()))
+    }
+
+    fn run_mcp_load(&mut self, input: &serde_json::Value) -> Result<String, String> {
+        let server_name = input["server"].as_str().unwrap_or("");
+        let server = self
+            .mcp_servers
+            .iter()
+            .find(|item| item.name == server_name)
+            .cloned()
+            .ok_or_else(|| format!("error: bad_path: unknown MCP server {server_name}"))?;
+        if server.network {
+            return Err(
+                "error: denied: a server that needs network stays undecided and was not started"
+                    .into(),
+            );
+        }
+        let mut client = McpClient::start(&server, &self.project.root)?;
+        let tools = client.list_tools(&server.name)?;
+        self.mcp_clients.insert(server.name.clone(), client);
+        for tool in &tools {
+            if !self
+                .mcp_tools
+                .iter()
+                .any(|known| known.qualified == tool.qualified)
+            {
+                self.mcp_tools.push(tool.clone());
+            }
+        }
+        serde_json::to_string(
+            &tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "server": tool.server,
+                        "tool": tool.name,
+                        "description": tool.description,
+                        "schema": tool.schema,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn run_mcp_dispatch(&mut self, input: &serde_json::Value) -> Result<String, String> {
+        let server = input["server"].as_str().unwrap_or("");
+        let tool = input["tool"].as_str().unwrap_or("");
+        let arguments = input
+            .get("arguments")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        self.call_mcp(server, tool, &arguments)
+    }
+
+    fn run_mcp_qualified(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Result<String, String> {
+        let (server, tool, arguments) = self.resolve_mcp_call(name, input)?;
+        self.call_mcp(&server, &tool, &arguments)
+    }
+
+    fn call_mcp(
+        &mut self,
+        server: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        let schema = self
+            .mcp_tools
+            .iter()
+            .find(|item| item.server == server && item.name == tool)
+            .map(|item| item.schema.clone())
+            .ok_or_else(|| format!("error: bad_path: unknown MCP tool {server}/{tool}"))?;
+        validate_arguments(&schema, arguments)?;
+        if !self.mcp_clients.contains_key(server) {
+            let spec = self
+                .mcp_servers
+                .iter()
+                .find(|item| item.name == server)
+                .cloned()
+                .ok_or_else(|| format!("error: bad_path: unknown MCP server {server}"))?;
+            let client = McpClient::start(&spec, &self.project.root)?;
+            self.mcp_clients.insert(server.to_string(), client);
+        }
+        let client = self
+            .mcp_clients
+            .get_mut(server)
+            .ok_or_else(|| "error: mcp: server is not running".to_string())?;
+        client.call(tool, arguments)
+    }
+
+    fn restore_mcp_tools(&mut self) {
+        if self.mcp_mode != McpMode::Dispatch {
+            return;
+        }
+        for env in self.log.events() {
+            let Event::ToolResult(result) = &env.event else {
+                continue;
+            };
+            let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&result.text) else {
+                continue;
+            };
+            for row in rows {
+                let server = row["server"].as_str().unwrap_or("").to_string();
+                let name = row["tool"].as_str().unwrap_or("").to_string();
+                if server.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let qualified = crate::mcp::qualified_name(&server, &name);
+                if self
+                    .mcp_tools
+                    .iter()
+                    .any(|tool| tool.qualified == qualified)
+                {
+                    continue;
+                }
+                self.mcp_tools.push(ListedTool {
+                    server,
+                    name,
+                    qualified,
+                    description: row["description"].as_str().unwrap_or("").to_string(),
+                    schema: row.get("schema").cloned().unwrap_or(serde_json::json!({})),
+                });
+            }
+        }
     }
 
     fn recompute(&mut self) {
@@ -1763,6 +2042,53 @@ fn read_instructions(workspace: &Path, cap: u64) -> Option<String> {
         let slice = slice.rsplit_once('\n').map(|(a, _)| a).unwrap_or(slice);
         Some(format!("{slice}\n[instructions cut at the size limit]"))
     }
+}
+
+fn is_gated_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "web_search" | "web_fetch" | "launch_app" | "mcp_load" | "mcp_dispatch"
+    ) || name.starts_with("mcp__")
+}
+
+fn mcp_extra_tools(
+    mode: McpMode,
+    servers: &[McpServer],
+    tools: &[ListedTool],
+) -> Vec<serde_json::Value> {
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    match mode {
+        McpMode::Deferred => deferred_tool_schemas(tools),
+        McpMode::Dispatch => dispatch_tool_schemas(),
+    }
+}
+
+fn tools_from_prefix(prefix: &Prefix) -> Vec<ListedTool> {
+    let mut tools = Vec::new();
+    for tool in &prefix.tools {
+        let Some(name) = tool["name"].as_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("mcp__") else {
+            continue;
+        };
+        let Some((server, tool_name)) = rest.split_once("__") else {
+            continue;
+        };
+        tools.push(ListedTool {
+            server: server.to_string(),
+            name: tool_name.to_string(),
+            qualified: name.to_string(),
+            description: tool["description"].as_str().unwrap_or("").to_string(),
+            schema: tool
+                .get("input_schema")
+                .cloned()
+                .unwrap_or(serde_json::json!({"type": "object"})),
+        });
+    }
+    tools
 }
 
 fn clip_git_text(output: &GitOutput) -> String {
