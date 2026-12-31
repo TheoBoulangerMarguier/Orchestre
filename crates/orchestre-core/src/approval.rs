@@ -32,6 +32,7 @@ pub struct ApprovalBook {
     open: HashMap<String, PermissionRequest>,
     decided: HashSet<String>,
     grants: HashSet<String>,
+    denied: HashSet<String>,
 }
 
 impl ApprovalBook {
@@ -45,11 +46,14 @@ impl ApprovalBook {
                 }
                 Event::PermissionDecision(decision) => {
                     book.decided.insert(decision.request_id.clone());
-                    if decision.decision == Decision::Allow
-                        && decision.scope == Scope::Session
-                        && let Some(request) = book.open.get(&decision.request_id)
-                    {
-                        book.grants.insert(request.hash.clone());
+                    if let Some(request) = book.open.get(&decision.request_id) {
+                        if decision.decision == Decision::Allow && decision.scope == Scope::Session
+                        {
+                            book.grants.insert(request.hash.clone());
+                        }
+                        if decision.decision == Decision::Deny {
+                            book.denied.insert(request.hash.clone());
+                        }
                     }
                     book.open.remove(&decision.request_id);
                 }
@@ -61,6 +65,10 @@ impl ApprovalBook {
 
     pub fn granted(&self, hash: &str) -> bool {
         self.grants.contains(hash)
+    }
+
+    pub fn denied(&self, hash: &str) -> bool {
+        self.denied.contains(hash)
     }
 
     pub fn remember_open(&mut self, request: PermissionRequest) {
@@ -76,6 +84,9 @@ impl ApprovalBook {
         self.open.remove(&decision.request_id);
         if decision.decision == Decision::Allow && decision.scope == Scope::Session {
             self.grants.insert(request.hash.clone());
+        }
+        if decision.decision == Decision::Deny {
+            self.denied.insert(request.hash.clone());
         }
     }
 

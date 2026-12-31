@@ -610,6 +610,44 @@ fn eval_denies_a_fake_tool_that_needs_approval() {
     assert_eq!(decision.request_id, request.request_id);
     assert_eq!(decision.decision, Decision::Deny);
     assert_eq!(decision.by, "eval");
+    let prefix = build_prefix(None);
+    let request = build_request(
+        &prefix,
+        engine.events(),
+        "claude-sonnet-5-6",
+        "medium",
+        16000,
+    );
+    assert_eq!(request["tools"], serde_json::json!(prefix.tools));
+    let text = request["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("Policy: denied git \"fake tool\""), "{text}");
+    assert!(text.contains("The tool list is unchanged."), "{text}");
+}
+
+#[test]
+fn refused_approval_is_not_asked_again() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace();
+    let mut engine = start(home.path(), ws.path(), FakeProvider::new(vec![]));
+    let first = engine
+        .ask_approval("fake-1", fake_action(), &mut |_| {})
+        .unwrap();
+    assert_eq!(first, AskOutcome::Denied);
+    let second = engine
+        .ask_approval("fake-2", fake_action(), &mut |_| {})
+        .unwrap();
+    assert_eq!(second, AskOutcome::Denied);
+    let decisions: Vec<_> = engine
+        .events()
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::PermissionDecision(decision) => Some(decision.by.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions, vec!["eval".to_string(), "policy".to_string()]);
 }
 
 #[test]
