@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use orchestre_core::{
     AnthropicProvider, AskOutcome, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply,
     GitRequest, GitStep, Provider, SystemClock, default_engine_homes, default_key_store, eval_root,
-    load_api_key, run_fake_eval, text_reply,
+    load_api_key, run_context_sweep, run_fake_eval, text_reply,
 };
 use orchestre_protocol::{Decision, Overrides, Scope, ServerMessage};
 use orchestre_win::api_key_target;
@@ -62,6 +62,9 @@ enum Commands {
         /// How many times to run each task. The baseline uses two.
         #[arg(long, default_value_t = 2)]
         passes: u32,
+        /// Print a fake context-budget table. Does not change the session budget.
+        #[arg(long)]
+        context_sweep: bool,
     },
     /// Protocol 1.0 for the GUI. Named pipe when it can be created, otherwise stdio.
     Serve {
@@ -101,13 +104,17 @@ fn main() {
         Commands::Resume { session_id, fake } => resume(&session_id, fake),
         Commands::Sessions { cmd } => sessions(cmd),
         Commands::Key { cmd } => key(cmd),
-        Commands::Eval { fake, passes } => eval(fake, passes),
+        Commands::Eval {
+            fake,
+            passes,
+            context_sweep,
+        } => eval(fake, passes, context_sweep),
         Commands::Serve { stdio, fake } => serve(stdio, fake),
     };
     std::process::exit(code);
 }
 
-fn eval(fake: bool, passes: u32) -> i32 {
+fn eval(fake: bool, passes: u32, context_sweep: bool) -> i32 {
     if !fake && std::env::var_os("ORCHESTRE_FAKE").is_none() {
         eprintln!(
             "the live baseline is on hold until a recorded model run is allowed. Re-run with --fake."
@@ -115,6 +122,20 @@ fn eval(fake: bool, passes: u32) -> i32 {
         return 2;
     }
     let root = eval_root();
+    if context_sweep {
+        return match run_context_sweep(&root) {
+            Ok(sweep) => {
+                print!("{}", sweep.render());
+                let _ = std::fs::remove_dir_all(&root);
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                let _ = std::fs::remove_dir_all(&root);
+                1
+            }
+        };
+    }
     match run_fake_eval(&root, passes) {
         Ok(report) => {
             print!("{}", report.render());
