@@ -1,0 +1,7 @@
+# MS3 sandboxed execution
+
+SP1 has not passed. This milestone may build the spawn path, output filters and approvals. It must not claim that the network is off, and it must not claim a read fence on the user profile.
+
+No model-driven shell ships until SP1 passes or the user chooses a weaker promise. The session tool list is unchanged.
+
+The spawn path starts every child with a cleared environment and a short allowlist. Cancel ends the Job Object tree on Windows. That is process cleanup, not the two-account sandbox.

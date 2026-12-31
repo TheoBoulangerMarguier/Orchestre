@@ -5,6 +5,7 @@ mod config;
 mod decode;
 mod hash;
 mod names;
+mod output;
 mod paths;
 mod prices;
 mod prompt;
@@ -17,6 +18,7 @@ pub mod runtime;
 
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{Config, ConfigError};
+pub use output::filter_command_output;
 pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
 pub use provider::{
     AnthropicProvider, CallFailure, FakeProvider, FakeReply, Provider, StreamOk, parse_sse,
