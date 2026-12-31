@@ -26,3 +26,15 @@ Additions to the spec:
 - `permission_request` carries `action {kind, title, program?, args?, cwd?, url?, warnings?}`, `hash` and `scopes` (which scopes to offer). `permission_decision` carries `by`.
 - New durable event `compacted` (used from MS5).
 - `usage_snapshot` carries token totals, dollars, cache-read share, context tokens and each limit.
+
+## Endpoint (31 December 2026)
+
+`orchestre serve` speaks protocol 1.0.
+
+- On Windows it creates `\\.\pipe\orchestre-<user SID>` with a DACL for that user only, waits for one client, and exchanges frames on that pipe. This process handles that one connection and exits when the client disconnects. A later daemon keeps a run alive after the client closes.
+- If the pipe cannot be created, or on a platform without named pipes, it uses stdin and stdout and says so on stderr.
+- `orchestre serve --stdio` always uses stdin and stdout.
+- The first frame must be `hello`. A different major version ends the process.
+- `orchestre chat` and `orchestre run` stay line-oriented. They are not the GUI endpoint.
+
+`--fake` or `ORCHESTRE_FAKE` uses the fake provider. Without a stored key, `start_session` returns `config` and makes no network call.
