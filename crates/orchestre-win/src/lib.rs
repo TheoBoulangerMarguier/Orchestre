@@ -1,0 +1,24 @@
+//! OS helpers used by the core.
+//!
+//! On Windows these call Win32. On Linux they are a stand-in so the core can be
+//! tested; that stand-in is not a security boundary.
+
+mod creds;
+mod dirs;
+mod fs;
+mod lock;
+mod names;
+
+pub use creds::{
+    CredentialStore, FileCredentialStore, api_key_target, default_store, test_api_key_target,
+};
+pub use dirs::{Homes, default_homes};
+pub use fs::{
+    FileIdentity, OpenKind, Opened, PathError, identity, is_reparse_point, open_nofollow,
+    open_readwrite_exclusive, path_is_within,
+};
+pub use lock::{FileLock, LockError, try_lock_exclusive};
+pub use names::{is_reserved_device, name_has_forbidden_chars, name_trailing_dot_or_space};
+
+/// True when this build uses the real Windows checks.
+pub const IS_WINDOWS: bool = cfg!(windows);

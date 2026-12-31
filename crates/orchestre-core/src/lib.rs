@@ -1,0 +1,63 @@
+//! Orchestre core: one agent loop whose request is a pure function of the session log.
+
+mod clock;
+mod config;
+mod decode;
+mod hash;
+mod names;
+mod paths;
+mod prices;
+mod prompt;
+mod provider;
+mod redact;
+mod session;
+mod tools;
+
+pub mod runtime;
+
+pub use clock::{Clock, FakeClock, SystemClock};
+pub use config::{Config, ConfigError};
+pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
+pub use provider::{
+    AnthropicProvider, CallFailure, FakeProvider, FakeReply, Provider, StreamOk, parse_sse,
+    text_reply, tool_reply,
+};
+pub use runtime::{
+    Engine, EngineConfig, ExitKind, HomesOverride, default_engine_homes, default_key_store,
+    load_api_key,
+};
+pub use session::{LogError, SessionLog, delete_session, list_sessions, new_session_id};
+
+pub fn provider_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    provider::new_cancel()
+}
+
+pub fn trusted_folders(path: &std::path::Path) -> Vec<String> {
+    config::trusted_folders(path)
+}
+
+pub fn save_trusted(path: &std::path::Path, folders: &[String]) -> std::io::Result<()> {
+    config::save_trusted(path, folders)
+}
+
+pub fn check_path_for_test(path: &str) -> Result<(), String> {
+    paths::check_path_text(path).map_err(|e| e.message)
+}
+
+pub fn load_user_for_test(path: &std::path::Path) -> Result<Config, String> {
+    config::load_user(path)
+        .map_err(|e| e.to_string())
+        .and_then(|c| {
+            if c.model.is_empty() {
+                Err("empty".into())
+            } else {
+                Ok(c)
+            }
+        })
+}
+
+pub fn runtime_project(path: &std::path::Path) -> Result<(), String> {
+    paths::Project::open(path, Vec::new())
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
