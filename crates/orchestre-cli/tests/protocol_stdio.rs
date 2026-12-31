@@ -143,11 +143,41 @@ fn protocol_trust_is_stored_for_the_next_session() {
     let _ = child.wait();
     let trusted =
         std::fs::read_to_string(home.join("Roaming").join("trusted-folders.json")).unwrap();
-    let canon = std::fs::canonicalize(&workspace).unwrap();
-    assert!(
-        trusted.contains(&canon.to_string_lossy().to_string()),
-        "{trusted}"
+    let stored: Vec<String> = serde_json::from_str(&trusted).unwrap();
+    let canon = std::fs::canonicalize(&workspace)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // Compare the parsed path. A raw JSON search misses Windows paths because
+    // backslashes are escaped in the file.
+    assert!(stored.iter().any(|item| item == &canon), "{trusted}");
+
+    // The next start, without a trust field, must use the stored folder.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orchestre"))
+        .args(["serve", "--stdio", "--fake"])
+        .env("ORCHESTRE_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        r#"{{"type":"hello","data":{{"major":1,"minor":0,"client":"test"}}}}"#
+    )
+    .unwrap();
+    let _ = read_line(&mut stdout);
+    let again = format!(
+        r#"{{"type":"start_session","data":{{"workspace":{},"eval":true}}}}"#,
+        serde_json::to_string(&workspace.to_string_lossy()).unwrap()
     );
+    writeln!(stdin, "{again}").unwrap();
+    let second = read_until(&mut stdout, "session_attached");
+    assert!(second.contains("session_attached"), "{second}");
+    drop(stdin);
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }
 
