@@ -10,7 +10,7 @@ Decision: MS2 proceeds with the fake provider. The 80% cache-read share stays on
 
 ## SP3 — shell, files, process tree
 
-**Pass.** Windows CI on `windows-latest` (run 52960826478, head `e7cb72f`) passed the spike tests. The choices:
+**Pass.** Windows CI on `windows-latest` passed the spike tests on run 52960826478 (head `e7cb72f`) and again on run 52961723571 (head `00aa6c2`). The choices:
 
 - Product shell: Windows PowerShell 5.1, always present. The script is written to stdin. Model text is not passed as a `cmd.exe` argument.
 - UTF-8: the shell sets `[Console]::OutputEncoding` to UTF-8 before it writes. Git bash already printed `café` in the earlier probe; `pwsh` is not required.
