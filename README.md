@@ -10,6 +10,7 @@ orchestre run "read hello.txt" --workspace .
 orchestre chat --workspace .
 orchestre resume <session-id>
 orchestre sessions list
+orchestre serve --stdio
 ```
 
 Without a stored key the program stops and makes no network call. Tests use a fake provider (`--fake`) and never need a key.

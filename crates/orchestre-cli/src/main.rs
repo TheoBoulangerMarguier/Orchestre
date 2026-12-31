@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+mod protocol;
+
 use clap::{Parser, Subcommand};
 use orchestre_core::{
     AnthropicProvider, Engine, EngineConfig, ExitKind, FakeProvider, FakeReply, Provider,
@@ -51,6 +53,14 @@ enum Commands {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+    /// Protocol 1.0 for the GUI. Named pipe when it can be created, otherwise stdio.
+    Serve {
+        /// Speak protocol frames on stdin and stdout.
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long)]
+        fake: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -81,8 +91,35 @@ fn main() {
         Commands::Resume { session_id, fake } => resume(&session_id, fake),
         Commands::Sessions { cmd } => sessions(cmd),
         Commands::Key { cmd } => key(cmd),
+        Commands::Serve { stdio, fake } => serve(stdio, fake),
     };
     std::process::exit(code);
+}
+
+fn serve(stdio: bool, fake: bool) -> i32 {
+    if !stdio {
+        match orchestre_win::serve_pipe() {
+            Ok(stream) => {
+                eprintln!(
+                    "protocol pipe {}",
+                    orchestre_win::pipe_name().unwrap_or_default()
+                );
+                match stream.try_clone() {
+                    Ok(writer) => {
+                        let reader = std::io::BufReader::new(stream);
+                        return protocol::serve_stream(reader, writer, fake);
+                    }
+                    Err(err) => {
+                        eprintln!("named pipe not ready ({err}); using stdio");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("named pipe not ready ({err}); using stdio");
+            }
+        }
+    }
+    protocol::serve_stdio(fake)
 }
 
 fn run_once(
