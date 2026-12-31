@@ -1,0 +1,28 @@
+# Protocol changes
+
+Changes and additions relative to the accepted spec (`protocol-and-process.md`, 30 December 2026). The code in `crates/orchestre-protocol` is the exact wire format. The current version is 1.0.
+
+## 1.0 (31 December 2026): first implementation
+
+Frame shapes:
+
+- Command: `{"type":"send_message","data":{"text":"..."}}`. Commands without fields have no `data` (`{"type":"cancel"}`).
+- Durable event: `{"v":1,"seq":7,"ts":"...","type":"...","data":{}}`, identical to a session log line.
+- Live event: `{"type":"...","data":{}}`, with no `seq`. A frame with `seq` is durable.
+
+Additions to the spec:
+
+- `start_session` has an optional `trust` field. With no stored answer for the folder and no `trust`, the reply is an `error` with code `trust_required`; send `start_session` again with `trust: true` or `false`.
+- New commands `list_sessions` and `delete_session`, and live event `sessions`.
+- New live event `session_attached {session_id, workspace, trusted, last_seq, running}`, sent after `start_session`, `resume_session` and `attach`, before replayed events.
+- A connection is attached to at most one session; session commands act on it.
+- New error codes `trust_required`, `version_mismatch`, `config`, `internal`.
+- `status` is `{"state":"running_tool","name":"read"}`, with `seconds` for `waiting_retry` and `request_id` for `waiting_approval`.
+- `session_started` also carries `session_id`, `provider`, and the full price entry and limits.
+- `user_message` has optional `notes`: text the orchestrator added for the model (for example, files restored by a rejection).
+- In `model_response`, a tool call is `{"type":"tool_use","id","name","input_json"}`; `input_json` is the raw streamed JSON string. `tool_started.input` is the parsed value.
+- `file_changed` carries the unified diff inline as `diff` (cut when large), besides `diff_blob`, so a client can draw a patch preview without reading blobs. It also lists `created_dirs`.
+- `turn_ended` has `turn` and an optional `detail` sentence.
+- `permission_request` carries `action {kind, title, program?, args?, cwd?, url?, warnings?}`, `hash` and `scopes` (which scopes to offer). `permission_decision` carries `by`.
+- New durable event `compacted` (used from MS5).
+- `usage_snapshot` carries token totals, dollars, cache-read share, context tokens and each limit.
