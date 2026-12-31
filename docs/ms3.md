@@ -7,3 +7,5 @@ No model-driven shell ships until SP1 passes or the user chooses a weaker promis
 The spawn path starts every child with a cleared environment and a short allowlist. Cancel ends the Job Object tree on Windows. That is process cleanup, not the two-account sandbox.
 
 Approvals are recorded in the session log. Each request is bound to a hash of the stripped action. The first answer wins. Eval mode denies every request and writes `by: eval`. Command classification is local and does not run a command. The model still has no shell tool.
+
+Known cargo, rustc and pytest output is reduced to the failing lines. The full log is written to the session blob store. A call that was denied is not run again. A repeated failure with no file change in between still stops the turn.

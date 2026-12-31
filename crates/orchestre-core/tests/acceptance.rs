@@ -259,6 +259,51 @@ fn refused_secret_files() {
 }
 
 #[test]
+fn denied_call_is_not_run_again() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace();
+    fs::write(ws.path().join(".env"), "SECRET=1\n").unwrap();
+    let provider = FakeProvider::new(vec![
+        FakeReply::Ok(tool_reply(
+            "t1",
+            "read",
+            json!({"path": ".env"}),
+            Usage::default(),
+        )),
+        FakeReply::Ok(tool_reply(
+            "t2",
+            "read",
+            json!({"path": ".env"}),
+            Usage::default(),
+        )),
+    ]);
+    let mut engine = start(home.path(), ws.path(), provider);
+    engine.send_message("read env", &mut |_| {}).unwrap();
+    let results: Vec<_> = engine
+        .events()
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(!results[0].contains("was not run again"), "{}", results[0]);
+    assert!(
+        results[1].contains("this call was denied earlier and was not run again"),
+        "{}",
+        results[1]
+    );
+    let stopped = engine.events().iter().any(|e| {
+        matches!(
+            &e.event,
+            Event::TurnEnded(end) if end.reason == TurnEndReason::Loop
+        )
+    });
+    assert!(stopped);
+}
+
+#[test]
 fn planted_key_is_redacted() {
     let home = tempfile::tempdir().unwrap();
     let ws = workspace();
