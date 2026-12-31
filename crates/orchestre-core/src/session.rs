@@ -129,6 +129,7 @@ impl SessionLog {
         let events = self.events.clone();
         let mut open_calls: Vec<(String, f64)> = Vec::new();
         let mut open_tools: Vec<String> = Vec::new();
+        let mut open_approvals: Vec<String> = Vec::new();
         for env in &events {
             match &env.event {
                 Event::ModelRequest(req) => {
@@ -140,9 +141,26 @@ impl SessionLog {
                 Event::ToolResult(result) => {
                     open_tools.retain(|id| id != &result.tool_use_id);
                 }
+                Event::PermissionRequest(request) => {
+                    open_approvals.push(request.tool_use_id.clone());
+                }
+                Event::PermissionDecision(decision) => {
+                    if let Some(request) = events.iter().find_map(|item| match &item.event {
+                        Event::PermissionRequest(request)
+                            if request.request_id == decision.request_id =>
+                        {
+                            Some(request.tool_use_id.clone())
+                        }
+                        _ => None,
+                    }) {
+                        open_approvals.retain(|id| id != &request);
+                    }
+                }
                 _ => {}
             }
         }
+        // A tool that is waiting for approval is not interrupted. The answer can still arrive.
+        open_tools.retain(|id| !open_approvals.iter().any(|open| open == id));
         for (call_id, reserved) in open_calls {
             self.append(
                 clock,

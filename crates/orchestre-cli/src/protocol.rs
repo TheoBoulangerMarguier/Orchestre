@@ -389,6 +389,18 @@ pub fn serve_client<R: BufRead, W: Write + Send + 'static>(
                 };
                 let mut emit = |msg: ServerMessage| write_msg(&out, &msg);
                 match current.answer_approval(&request_id, decision, scope, &mut emit) {
+                    Ok(AskOutcome::Allowed | AskOutcome::Denied) if current.tool_paused() => {
+                        let mut engine = state.engine.take().expect("session checked above");
+                        state.running.store(true, Ordering::SeqCst);
+                        state.cancel.store(false, Ordering::SeqCst);
+                        let out_thread = out.clone();
+                        let done = state.done_tx.clone();
+                        thread::spawn(move || {
+                            let mut emit = |msg: ServerMessage| write_msg(&out_thread, &msg);
+                            let _ = engine.continue_turn(&mut emit);
+                            let _ = done.send(engine);
+                        });
+                    }
                     Ok(AskOutcome::Allowed) => {
                         let is_git = current.events().iter().any(|envelope| {
                             matches!(
