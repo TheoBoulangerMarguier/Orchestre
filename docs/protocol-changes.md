@@ -55,6 +55,10 @@ Additions to the spec:
 - A web or launch tool asks for approval. The request shows the full query, the URL, or the resolved executable and arguments. The only scope is `once`. After `answer`, the paused turn continues.
 - The protocol minor is 2. A 1.1 client can still connect. It will not send the new override fields.
 
+## Command path (31 December 2026)
+
+No new command or event. A model `shell` call uses the existing `permission_request` and `answer`. The approval title is the exact command. A hello with minor 1 still connects.
+
 ## MS5 (31 December 2026)
 
 No new command or event. `compacted` was already in 1.0. A session still does not write it, because the compaction lever stays off until it is measured.

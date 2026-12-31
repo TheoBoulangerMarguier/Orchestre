@@ -12,4 +12,4 @@ Each lever is present and switched off. The live baseline is not recorded, so no
 
 Setting a lever to true in the user config stops startup. The repo file cannot turn a lever on.
 
-The model still has no shell and no git tool. This note does not claim SP1 passed, that the network is off, or that the user profile is fenced.
+The model has no git tool. A model command needs approval and is not a Windows sandbox. This note does not claim SP1 passed, that the network is off, or that the user profile is fenced.

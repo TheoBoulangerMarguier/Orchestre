@@ -1,8 +1,9 @@
 //! Approval requests bound to one exact action.
 //!
-//! The model still has no shell. This records a request, binds it to a hash of
-//! the stripped action, and accepts the first answer only. Eval mode denies
-//! every request and writes that denial to the session log.
+//! This records a request, binds it to a hash of the stripped action, and
+//! accepts the first answer only. Eval mode denies every request and writes
+//! that denial to the session log. A shell command is approved once. The hash
+//! includes the exact command text.
 
 use std::collections::{HashMap, HashSet};
 

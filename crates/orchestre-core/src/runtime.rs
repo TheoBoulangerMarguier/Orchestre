@@ -16,6 +16,7 @@ use crate::approval::{
     AnswerError, ApprovalBook, AskOutcome, action_hash, new_request_id, scopes_for, strip_action,
 };
 use crate::clock::Clock;
+use crate::command::{check_command, permission_action as command_permission, run_command};
 use crate::config::{self, Config};
 use crate::git::{self, GitOutput, GitRequest};
 use crate::hash::sha256_hex;
@@ -409,7 +410,7 @@ impl Engine {
 
     /// Record an approval request. Eval mode denies it and logs the denial.
     /// Outside eval, the request stays open until `answer_approval`.
-    /// This does not start a process and does not add a shell tool.
+    /// Asking does not start the command. The shell tool runs only after allow.
     pub fn ask_approval(
         &mut self,
         tool_use_id: &str,
@@ -1008,7 +1009,7 @@ impl Engine {
                     tool_use_id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),
-                    side_effects: name == "apply_patch",
+                    side_effects: name == "apply_patch" || name == "shell",
                 }),
                 emit,
             )?;
@@ -1024,6 +1025,7 @@ impl Engine {
                     status_ok: false,
                     denied: true,
                     file_change: None,
+                    full_output_blob: None,
                 }
             } else if invalid {
                 crate::tools::ToolOutput {
@@ -1033,6 +1035,7 @@ impl Engine {
                     status_ok: false,
                     denied: false,
                     file_change: None,
+                    full_output_blob: None,
                 }
             } else if is_gated_tool(&name) {
                 if !self.prefix.has_tool(&name) {
@@ -1041,6 +1044,7 @@ impl Engine {
                         status_ok: false,
                         denied: false,
                         file_change: None,
+                        full_output_blob: None,
                     }
                 } else {
                     match self.gated_tool(&id, &name, &input, emit)? {
@@ -1061,6 +1065,7 @@ impl Engine {
                     status_ok: false,
                     denied: false,
                     file_change: None,
+                    full_output_blob: None,
                 }
             } else {
                 run_tool(&self.project, &self.log, &self.config.limits, &name, &input)
@@ -1198,11 +1203,15 @@ impl Engine {
                     tool_use_id: id,
                     status,
                     text: output.text,
-                    full_output_blob: None,
+                    full_output_blob: output.full_output_blob.clone(),
                     duration_ms: started.elapsed().as_millis() as u64,
                 }),
                 emit,
             )?;
+            if self.cancel.load(Ordering::SeqCst) {
+                self.finish_cancel(emit)?;
+                return Ok(Some(ExitKind::Cancelled));
+            }
         }
         if self.cancel.load(Ordering::SeqCst) {
             self.finish_cancel(emit)?;
@@ -1412,7 +1421,12 @@ impl Engine {
                 Event::ToolStarted(tool)
                     if matches!(
                         tool.name.as_str(),
-                        "web_search" | "web_fetch" | "launch_app" | "mcp_load" | "mcp_dispatch"
+                        "web_search"
+                            | "web_fetch"
+                            | "launch_app"
+                            | "mcp_load"
+                            | "mcp_dispatch"
+                            | "shell"
                     ) || tool.name.starts_with("mcp__") =>
                 {
                     open = Some((
@@ -1459,6 +1473,7 @@ impl Engine {
                 status_ok: false,
                 denied: true,
                 file_change: None,
+                full_output_blob: None,
             }
         };
         if output.denied {
@@ -1480,11 +1495,15 @@ impl Engine {
                     ToolStatus::Error
                 },
                 text: output.text,
-                full_output_blob: None,
+                full_output_blob: output.full_output_blob,
                 duration_ms: 0,
             }),
             emit,
         )?;
+        if self.cancel.load(Ordering::SeqCst) {
+            self.finish_cancel(emit)?;
+            return Ok(Some(ExitKind::Cancelled));
+        }
         let rest = std::mem::take(&mut self.paused_rest);
         if rest.is_empty() {
             return Ok(None);
@@ -1535,11 +1554,16 @@ impl Engine {
         let action = match self.action_for(name, input) {
             Ok(action) => action,
             Err(text) => {
+                let denied = text.contains("outside_project")
+                    || text.contains("link")
+                    || text.contains("protected")
+                    || text.contains("hard_linked");
                 return Ok(Gated::Done(crate::tools::ToolOutput {
                     text,
                     status_ok: false,
-                    denied: false,
+                    denied,
                     file_change: None,
+                    full_output_blob: None,
                 }));
             }
         };
@@ -1550,6 +1574,7 @@ impl Engine {
                 status_ok: false,
                 denied: true,
                 file_change: None,
+                full_output_blob: None,
             })),
             AskOutcome::Allowed => Ok(Gated::Done(self.run_gated(name, input)?)),
         }
@@ -1596,6 +1621,17 @@ impl Engine {
             }
             "mcp_load" | "mcp_dispatch" => self.mcp_action(name, input),
             name if name.starts_with("mcp__") => self.mcp_action(name, input),
+            "shell" => {
+                let command = input["command"].as_str().unwrap_or("").trim().to_string();
+                if command.is_empty() {
+                    return Err("error: bad_path: the command is empty".into());
+                }
+                // Path rules run before approval, so a refused write is not offered.
+                if let Err(err) = check_command(&self.project, &command) {
+                    return Err(err.message);
+                }
+                Ok(command_permission(&command, &self.project.root))
+            }
             "launch_app" => {
                 let registry = load_registry(&registry_path(&self.homes.roaming))
                     .map_err(|e| format!("error: bad_path: {e}"))?;
@@ -1624,6 +1660,15 @@ impl Engine {
         name: &str,
         input: &serde_json::Value,
     ) -> Result<crate::tools::ToolOutput, String> {
+        if name == "shell" {
+            return Ok(run_command(
+                &self.project,
+                &self.log,
+                &self.config.limits,
+                input["command"].as_str().unwrap_or(""),
+                &self.cancel,
+            ));
+        }
         let result = match name {
             "web_search" => search_fixture(input["query"].as_str().unwrap_or("")),
             "web_fetch" => self.fetch_through_helper(input["url"].as_str().unwrap_or("")),
@@ -1639,6 +1684,7 @@ impl Engine {
                         status_ok: false,
                         denied: true,
                         file_change: None,
+                        full_output_blob: None,
                     });
                 }
                 start_app(&resolved.exe, &resolved.args).map(|pid| {
@@ -1656,12 +1702,14 @@ impl Engine {
                 status_ok: true,
                 denied: false,
                 file_change: None,
+                full_output_blob: None,
             },
             Err(text) => crate::tools::ToolOutput {
                 text: format!("error: {text}"),
                 status_ok: false,
                 denied: false,
                 file_change: None,
+                full_output_blob: None,
             },
         })
     }
@@ -1713,12 +1761,14 @@ impl Engine {
                 status_ok: true,
                 denied: false,
                 file_change: None,
+                full_output_blob: None,
             },
             Err(text) => crate::tools::ToolOutput {
                 text,
                 status_ok: false,
                 denied: false,
                 file_change: None,
+                full_output_blob: None,
             },
         }
     }
@@ -2045,7 +2095,7 @@ fn read_instructions(workspace: &Path, cap: u64) -> Option<String> {
 fn is_gated_tool(name: &str) -> bool {
     matches!(
         name,
-        "web_search" | "web_fetch" | "launch_app" | "mcp_load" | "mcp_dispatch"
+        "web_search" | "web_fetch" | "launch_app" | "mcp_load" | "mcp_dispatch" | "shell"
     ) || name.starts_with("mcp__")
 }
 

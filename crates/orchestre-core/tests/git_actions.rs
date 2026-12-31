@@ -1,4 +1,4 @@
-//! Orchestrator git actions. These tests do not give the model a shell.
+//! Orchestrator git actions. The model has no git tool.
 //! They do not claim the network is off or that the user profile is fenced.
 
 use std::fs;

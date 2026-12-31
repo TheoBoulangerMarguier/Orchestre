@@ -18,6 +18,8 @@ pub struct ToolOutput {
     pub status_ok: bool,
     pub denied: bool,
     pub file_change: Option<PendingChange>,
+    /// Full command log when the text sent to the model is shorter.
+    pub full_output_blob: Option<String>,
 }
 
 pub struct PendingChange {
@@ -51,6 +53,7 @@ pub fn run_tool(
             status_ok: false,
             denied: err.denied,
             file_change: None,
+            full_output_blob: None,
         },
     }
 }
@@ -339,6 +342,7 @@ fn patch_tool(
     Ok(ToolOutput {
         text: format!("patched {display}"),
         status_ok: true,
+        full_output_blob: None,
         denied: false,
         file_change: Some(PendingChange {
             path: display,
@@ -438,6 +442,7 @@ fn create_file(project: &Project, path: &str, new_text: &str) -> Result<ToolOutp
         text: format!("created {display}"),
         status_ok: true,
         denied: false,
+        full_output_blob: None,
         file_change: Some(PendingChange {
             path: display,
             pre_image: None,
@@ -616,6 +621,7 @@ fn ok(text: String) -> ToolOutput {
         status_ok: true,
         denied: false,
         file_change: None,
+        full_output_blob: None,
     }
 }
 

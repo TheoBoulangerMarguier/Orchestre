@@ -31,7 +31,8 @@ pub use names::{is_reserved_device, name_has_forbidden_chars, name_trailing_dot_
 pub use pipe::{PipeServer, PipeStream, listen_pipe, pipe_name, pipe_ready, serve_pipe};
 pub use secret::read_hidden_line;
 pub use spawn::{
-    HeldChild, SpawnError, SpawnOutput, SpawnRequest, child_env, mcp_frame, run_child, spawn_held,
+    HeldChild, SpawnError, SpawnOutput, SpawnRequest, child_env, mcp_frame, run_child,
+    run_child_for, spawn_held,
 };
 
 /// True when this build uses the real Windows checks.

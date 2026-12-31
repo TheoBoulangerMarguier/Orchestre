@@ -1,4 +1,4 @@
-//! Orchestrator git actions. The model has no shell and no git tool.
+//! Orchestrator git actions. The model has no git tool.
 //!
 //! Commit, push, fetch and pull run only after an approval. Hooks and
 //! fsmonitor stay off. Repository settings that name a program are overridden
