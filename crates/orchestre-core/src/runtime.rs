@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use orchestre_protocol::{
-    BudgetRaised, ContentBlock, Decision, Envelope, Event, FileChange, LimitKind, LiveEvent,
-    ModelFailed, ModelRequest, ModelResponse, Overrides, PermissionAction, PermissionDecision,
-    PermissionRequest, Scope, ServerMessage, SessionResumed, SessionStarted, Status, ToolResult,
-    ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage, UsageSnapshot,
-    UserMessage,
+    BudgetRaised, ContentBlock, Decision, Envelope, Event, FileChange, GitFinished, GitStatus,
+    LimitKind, LiveEvent, ModelFailed, ModelRequest, ModelResponse, Overrides, PermissionAction,
+    PermissionDecision, PermissionRequest, Scope, ServerMessage, SessionResumed, SessionStarted,
+    Status, ToolResult, ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage,
+    UsageSnapshot, UserMessage,
 };
 use orchestre_win::{CredentialStore, Homes, default_homes, default_store, try_lock_exclusive};
 
@@ -191,7 +191,7 @@ impl Engine {
             &cfg.secrets,
         )
         .map_err(|e| e.to_string())?;
-        Ok(Self {
+        let mut engine = Self {
             model: config.model.clone(),
             effort: config.effort.clone(),
             max_tokens: config.max_tokens,
@@ -225,7 +225,9 @@ impl Engine {
             running: false,
             approvals: ApprovalBook::default(),
             _workspace_lock: workspace_lock,
-        })
+        };
+        engine.record_git_status(&mut |_| {})?;
+        Ok(engine)
     }
 
     pub fn resume(
@@ -309,6 +311,7 @@ impl Engine {
             _workspace_lock: workspace_lock,
         };
         engine.recompute();
+        engine.record_git_status(&mut |_| {})?;
         Ok(engine)
     }
 
@@ -448,7 +451,8 @@ impl Engine {
             AskOutcome::Denied => Ok(GitStep::Denied),
             AskOutcome::Waiting { request_id } => Ok(GitStep::Waiting { request_id }),
             AskOutcome::Allowed => {
-                let output = git::run_request(&self.project.root, &request, &self.cancel)?;
+                let request_id = self.last_git_request_id()?;
+                let output = self.run_and_record_git(&request_id, &request, emit)?;
                 Ok(GitStep::Ran(output))
             }
         }
@@ -456,7 +460,11 @@ impl Engine {
 
     /// Run a git action whose approval was allowed. A denial or an open request
     /// does not start git.
-    pub fn finish_git_action(&mut self, request_id: &str) -> Result<GitOutput, String> {
+    pub fn finish_git_action(
+        &mut self,
+        request_id: &str,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<GitOutput, String> {
         let mut allowed = false;
         let mut action = None;
         for envelope in self.log.events() {
@@ -475,7 +483,64 @@ impl Engine {
         }
         let action = action.ok_or_else(|| "git approval is missing".to_string())?;
         let request = git::request_from_action(&action)?;
-        git::run_request(&self.project.root, &request, &self.cancel)
+        self.run_and_record_git(request_id, &request, emit)
+    }
+
+    fn last_git_request_id(&self) -> Result<String, String> {
+        self.log
+            .events()
+            .iter()
+            .rev()
+            .find_map(|envelope| match &envelope.event {
+                Event::PermissionRequest(request) => Some(request.request_id.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "git approval is missing".to_string())
+    }
+
+    fn run_and_record_git(
+        &mut self,
+        request_id: &str,
+        request: &GitRequest,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<GitOutput, String> {
+        let output = git::run_request(&self.project.root, request, &self.cancel)?;
+        let title = match request {
+            GitRequest::Commit { .. } => "git commit".to_string(),
+            GitRequest::Push { remote, branch } => format!("git push {remote} {branch}"),
+            GitRequest::Fetch { remote } => format!("git fetch {remote}"),
+            GitRequest::Pull { remote, branch } => format!("git pull {remote} {branch}"),
+        };
+        self.append(
+            Event::GitFinished(GitFinished {
+                request_id: request_id.to_string(),
+                title,
+                code: output.code,
+                text: clip_git_text(&output),
+            }),
+            emit,
+        )?;
+        self.record_git_status(emit)?;
+        Ok(output)
+    }
+
+    /// Record a summarized git status when the folder is a repository.
+    /// The request stays a function of the log: this line is written first.
+    pub fn record_git_status(&mut self, emit: &mut dyn FnMut(ServerMessage)) -> Result<(), String> {
+        let Some(summary) = git::status_summary(&self.project.root, &self.cancel) else {
+            return Ok(());
+        };
+        let last = self.log.events().iter().rev().find_map(|envelope| {
+            if let Event::GitStatus(status) = &envelope.event {
+                Some(status.summary.as_str())
+            } else {
+                None
+            }
+        });
+        if last == Some(summary.as_str()) {
+            return Ok(());
+        }
+        self.append(Event::GitStatus(GitStatus { summary }), emit)
     }
 
     pub fn send_message(
@@ -543,6 +608,7 @@ impl Engine {
             }),
             emit,
         )?;
+        self.record_git_status(emit)?;
         Ok(())
     }
 
@@ -966,6 +1032,7 @@ impl Engine {
                     && let Some(path) = input["path"].as_str()
                 {
                     self.patch_fails.remove(path);
+                    self.record_git_status(emit)?;
                 }
             } else {
                 self.last_ok = None;
@@ -1342,6 +1409,25 @@ fn read_instructions(workspace: &Path, cap: u64) -> Option<String> {
         let slice = slice.rsplit_once('\n').map(|(a, _)| a).unwrap_or(slice);
         Some(format!("{slice}\n[instructions cut at the size limit]"))
     }
+}
+
+fn clip_git_text(output: &GitOutput) -> String {
+    let mut text = String::new();
+    if !output.stdout.trim().is_empty() {
+        text.push_str(output.stdout.trim_end());
+    }
+    if !output.stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(output.stderr.trim_end());
+    }
+    const LIMIT: usize = 4000;
+    if text.len() > LIMIT {
+        text.truncate(LIMIT);
+        text.push_str("\n[git output cut]");
+    }
+    text
 }
 
 pub fn load_api_key(store: &dyn CredentialStore, target: &str) -> Result<String, String> {

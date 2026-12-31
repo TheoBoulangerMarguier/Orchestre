@@ -1,6 +1,6 @@
 # Protocol changes
 
-Changes and additions relative to the accepted spec (`protocol-and-process.md`, 30 December 2026). The code in `crates/orchestre-protocol` is the exact wire format. The current version is 1.0.
+Changes and additions relative to the accepted spec (`protocol-and-process.md`, 30 December 2026). The code in `crates/orchestre-protocol` is the exact wire format. The current version is 1.1.
 
 ## 1.0 (31 December 2026): first implementation
 
@@ -38,3 +38,10 @@ Additions to the spec:
 - `orchestre chat` and `orchestre run` stay line-oriented. They are not the GUI endpoint.
 
 `--fake` or `ORCHESTRE_FAKE` uses the fake provider. Without a stored key, `start_session` returns `config` and makes no network call.
+
+## 1.1 (31 December 2026): git actions and answers
+
+- New command `git_action` with `op` (`commit`, `push`, `fetch`, `pull`) and optional `message`, `remote` and `branch`. The orchestrator asks for approval, then runs the action only after `answer` allows it, or at once when a session grant already covers the same hash.
+- `answer` is handled. The first answer wins. A later answer returns `already_decided`. An allowed git request then runs.
+- New durable events `git_status` (`summary`) and `git_finished` (`request_id`, `title`, `code`, `text`). Clients that do not know these types ignore them.
+- The protocol minor is 1. A 1.0 client can still connect. It will not send `git_action`.

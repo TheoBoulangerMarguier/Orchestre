@@ -55,6 +55,17 @@ pub enum Command {
         #[serde(default)]
         scope: Scope,
     },
+    /// Orchestrator git. The model has no git tool. The action waits for `answer`
+    /// unless a session grant already covers the same exact action.
+    GitAction {
+        op: GitOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
 }
 
 /// Settings a client may choose for a new session.
@@ -100,4 +111,13 @@ pub enum Scope {
     Once,
     /// The same exact action for the rest of the session. Refused where the request does not offer it.
     Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOp {
+    Commit,
+    Push,
+    Fetch,
+    Pull,
 }

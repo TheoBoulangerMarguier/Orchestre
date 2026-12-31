@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::Command;
 
 use orchestre_core::{
-    AskOutcome, Engine, EngineConfig, FakeProvider, GitRequest, GitStep, SystemClock,
+    AskOutcome, Engine, EngineConfig, FakeProvider, GitRequest, GitStep, SystemClock, build_prefix,
+    build_request, request_bytes, summarize_porcelain,
 };
 use orchestre_protocol::{Decision, Event, Overrides, Scope};
 use orchestre_win::Homes;
@@ -126,7 +127,7 @@ fn approved_commit_does_not_run_a_hook() {
         panic!("expected approval");
     };
     approve(&mut engine, &request_id);
-    let output = engine.finish_git_action(&request_id).unwrap();
+    let output = engine.finish_git_action(&request_id, &mut |_| {}).unwrap();
     assert_eq!(output.code, Some(0), "{}", output.stderr);
     assert!(!repo.path().join("hook-ran").exists());
     let log = Command::new("git")
@@ -180,7 +181,7 @@ fn approved_push_fetch_and_pull_use_a_local_remote() {
         Some(remote.path().to_str().unwrap())
     );
     approve(&mut engine, &request_id);
-    let pushed = engine.finish_git_action(&request_id).unwrap();
+    let pushed = engine.finish_git_action(&request_id, &mut |_| {}).unwrap();
     assert_eq!(pushed.code, Some(0), "{}", pushed.stderr);
 
     let GitStep::Waiting { request_id } = engine
@@ -196,7 +197,7 @@ fn approved_push_fetch_and_pull_use_a_local_remote() {
         panic!("fetch approval");
     };
     approve(&mut engine, &request_id);
-    let fetched = engine.finish_git_action(&request_id).unwrap();
+    let fetched = engine.finish_git_action(&request_id, &mut |_| {}).unwrap();
     assert_eq!(fetched.code, Some(0), "{}", fetched.stderr);
 
     let clone = tempfile::tempdir().unwrap();
@@ -231,7 +232,7 @@ fn approved_push_fetch_and_pull_use_a_local_remote() {
         panic!("pull approval");
     };
     approve(&mut engine, &request_id);
-    let pulled = engine.finish_git_action(&request_id).unwrap();
+    let pulled = engine.finish_git_action(&request_id, &mut |_| {}).unwrap();
     assert_eq!(pulled.code, Some(0), "{}", pulled.stderr);
     // Windows Git may check the file out with CRLF. The pull still has to land the new text.
     let pulled_text = fs::read_to_string(repo.path().join("readme.txt")).unwrap();
@@ -254,4 +255,56 @@ fn repo_programs_are_overridden_before_git_runs() {
     assert!(flags.iter().any(|flag| flag == "credential.helper="));
     assert!(flags.iter().any(|flag| flag == "core.sshCommand=ssh"));
     assert!(flags.iter().any(|flag| flag == "filter.evil.clean="));
+}
+
+#[test]
+fn porcelain_summary_omits_file_names() {
+    let text = "## main...origin/main\n M readme.txt\n?? secret.txt\n";
+    let summary = summarize_porcelain(text);
+    assert_eq!(summary, "Git status: on main, 2 changed files.");
+    assert!(!summary.contains("readme.txt"));
+    assert!(!summary.contains("secret.txt"));
+}
+
+#[test]
+fn git_status_is_logged_and_rebuilt_into_the_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo_with_commit();
+    fs::write(repo.path().join("readme.txt"), "two\n").unwrap();
+    let engine = engine(home.path(), repo.path(), true);
+    let summary = engine
+        .events()
+        .iter()
+        .find_map(|event| match &event.event {
+            Event::GitStatus(status) => Some(status.summary.clone()),
+            _ => None,
+        })
+        .expect("git status");
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+    assert_eq!(summary, format!("Git status: on {branch}, 1 changed file."));
+    assert!(!summary.contains("readme.txt"));
+    let prefix = build_prefix(None);
+    let request = build_request(
+        &prefix,
+        engine.events(),
+        "claude-sonnet-5-6",
+        "medium",
+        16000,
+    );
+    let bytes = String::from_utf8(request_bytes(&request)).unwrap();
+    assert!(bytes.contains("Git status:"), "{bytes}");
+    assert!(!bytes.contains("readme.txt"), "{bytes}");
+    let again = request_bytes(&build_request(
+        &prefix,
+        engine.events(),
+        "claude-sonnet-5-6",
+        "medium",
+        16000,
+    ));
+    assert_eq!(request_bytes(&request), again);
 }

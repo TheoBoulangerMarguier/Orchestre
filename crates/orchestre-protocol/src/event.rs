@@ -64,6 +64,8 @@ events! {
     PermissionRequest(PermissionRequest) = "permission_request",
     PermissionDecision(PermissionDecision) = "permission_decision",
     Compacted(Compacted) = "compacted",
+    GitStatus(GitStatus) = "git_status",
+    GitFinished(GitFinished) = "git_finished",
 }
 
 impl Serialize for Envelope {
@@ -405,6 +407,21 @@ pub struct PermissionDecision {
     pub scope: Scope,
     /// `user`, `session_grant`, `policy` or `eval`.
     pub by: String,
+}
+
+/// Summarized `git status` for the prompt. File names are omitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitStatus {
+    pub summary: String,
+}
+
+/// Result of one approved orchestrator git action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitFinished {
+    pub request_id: String,
+    pub title: String,
+    pub code: Option<i32>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

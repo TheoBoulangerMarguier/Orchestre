@@ -101,6 +101,40 @@ pub fn remote_url(repo: &Path, remote: &str, cancel: &AtomicBool) -> Result<Stri
     Ok(url)
 }
 
+/// Summarized status for the prompt. `None` when the folder is not a git repo.
+/// Hooks and fsmonitor stay off, same as the other orchestrator git runs.
+pub fn status_summary(repo: &Path, cancel: &AtomicBool) -> Option<String> {
+    let output = run_git(repo, &["status", "--porcelain=v1", "-b"], cancel).ok()?;
+    if output.code != Some(0) {
+        return None;
+    }
+    Some(summarize_porcelain(&output.stdout))
+}
+
+/// Branch and changed-file count only. Paths stay out of the prompt.
+pub fn summarize_porcelain(text: &str) -> String {
+    let mut lines = text.lines();
+    let head = lines.next().unwrap_or("").trim_end_matches('\r');
+    let branch = head
+        .strip_prefix("## ")
+        .unwrap_or(head)
+        .split("...")
+        .next()
+        .unwrap_or(head)
+        .trim();
+    let branch = if branch.is_empty() { "unknown" } else { branch };
+    let changed = lines
+        .filter(|line| !line.trim_end_matches('\r').is_empty())
+        .count();
+    if changed == 0 {
+        format!("Git status: on {branch}, clean.")
+    } else if changed == 1 {
+        format!("Git status: on {branch}, 1 changed file.")
+    } else {
+        format!("Git status: on {branch}, {changed} changed files.")
+    }
+}
+
 pub fn run_request(
     repo: &Path,
     request: &GitRequest,
