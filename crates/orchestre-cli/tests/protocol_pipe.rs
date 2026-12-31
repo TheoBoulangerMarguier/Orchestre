@@ -3,26 +3,49 @@
 #![cfg(windows)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Both tests start `orchestre serve`, which always creates the one user pipe.
+/// Cargo runs tests in parallel, so the second process would see the pipe busy.
+static USER_PIPE: Mutex<()> = Mutex::new(());
+
+fn lock_user_pipe() -> MutexGuard<'static, ()> {
+    USER_PIPE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[test]
 fn client_close_keeps_the_turn_and_attach_replays() {
+    let _pipe_guard = lock_user_pipe();
     let home = tempfile_dir();
     let workspace = home.join("proj");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("hello.txt"), "hello\n").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orchestre"))
-        .args(["serve", "--fake"])
-        .env("ORCHESTRE_HOME", &home)
-        .env("ORCHESTRE_FAKE_HANG", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .env("ORCHESTRE_HOME", &home)
+            .env("ORCHESTRE_FAKE_HANG", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
     let pipe = read_pipe_name(&mut stderr);
 
     let (mut stdin, mut stdout) = connect(&pipe);
@@ -79,23 +102,25 @@ fn client_close_keeps_the_turn_and_attach_replays() {
 
     drop(stdin);
     drop(stdout);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn second_daemon_does_not_start() {
+    let _pipe_guard = lock_user_pipe();
     let home = tempfile_dir();
-    let mut first = Command::new(env!("CARGO_BIN_EXE_orchestre"))
-        .args(["serve", "--fake"])
-        .env("ORCHESTRE_HOME", &home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let mut stderr = BufReader::new(first.stderr.take().unwrap());
+    let mut first = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_orchestre"))
+            .args(["serve", "--fake"])
+            .env("ORCHESTRE_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stderr = BufReader::new(first.0.stderr.take().unwrap());
     let _pipe = read_pipe_name(&mut stderr);
 
     let second = Command::new(env!("CARGO_BIN_EXE_orchestre"))
@@ -114,8 +139,7 @@ fn second_daemon_does_not_start() {
     let err = String::from_utf8_lossy(&second.stderr);
     assert!(err.contains("named pipe not ready"), "{err}");
 
-    let _ = first.kill();
-    let _ = first.wait();
+    drop(first);
     let _ = std::fs::remove_dir_all(&home);
 }
 
