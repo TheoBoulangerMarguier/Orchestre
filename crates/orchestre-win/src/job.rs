@@ -88,6 +88,22 @@ impl Drop for Job {
     }
 }
 
+impl Job {
+    /// Put an already started process in this job so cancel can end its tree.
+    pub fn assign_pid(&self, pid: u32) -> Result<(), JobError> {
+        #[cfg(windows)]
+        {
+            windows_assign(self, pid)
+        }
+        #[cfg(not(windows))]
+        {
+            // The Linux stand-in kills a process group. Record the child as that group.
+            *self.group.lock().expect("job group") = Some(pid as i32);
+            Ok(())
+        }
+    }
+}
+
 /// Wait briefly for `pid` to disappear. Returns true if it is gone.
 pub fn wait_gone(pid: u32, attempts: u32) -> bool {
     for _ in 0..attempts {
@@ -212,6 +228,25 @@ fn windows_spawn(
         CloseHandle(info.hProcess);
     }
     Ok(ProcessProbe { pid })
+}
+
+#[cfg(windows)]
+fn windows_assign(job: &Job, pid: u32) -> Result<(), JobError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let assigned = unsafe { AssignProcessToJobObject(job.handle, handle) };
+    unsafe { CloseHandle(handle) };
+    if assigned == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
