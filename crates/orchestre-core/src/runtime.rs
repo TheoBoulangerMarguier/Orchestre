@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use orchestre_protocol::{
-    BudgetRaised, ContentBlock, Decision, Envelope, Event, FileChange, GitFinished, GitStatus,
-    LimitKind, LiveEvent, ModelFailed, ModelRequest, ModelResponse, Overrides, PermissionAction,
-    PermissionDecision, PermissionRequest, Scope, ServerMessage, SessionResumed, SessionStarted,
-    Status, ToolResult, ToolStarted, ToolStatus, TurnEndReason, TurnEnded, TurnRejected, Usage,
-    UsageSnapshot, UserMessage,
+    ActionKind, BudgetRaised, ContentBlock, Decision, Envelope, Event, FileChange, GitFinished,
+    GitStatus, LimitKind, LiveEvent, ModelFailed, ModelRequest, ModelResponse, Overrides,
+    PermissionAction, PermissionDecision, PermissionRequest, Scope, ServerMessage, SessionResumed,
+    SessionStarted, Status, ToolResult, ToolStarted, ToolStatus, TurnEndReason, TurnEnded,
+    TurnRejected, Usage, UsageSnapshot, UserMessage,
 };
 use orchestre_win::{CredentialStore, Homes, default_homes, default_store, try_lock_exclusive};
 
@@ -19,14 +19,16 @@ use crate::clock::Clock;
 use crate::config::{self, Config};
 use crate::git::{self, GitOutput, GitRequest};
 use crate::hash::sha256_hex;
+use crate::launch::{load_registry, registry_path, resolve_launch, start_app};
 use crate::paths::Project;
 use crate::prices;
-use crate::prompt::{Prefix, build_prefix, build_request, request_bytes};
+use crate::prompt::{Prefix, build_prefix_for, build_request, request_bytes};
 use crate::provider::{
     API_VERSION, CallFailure, Provider, Retry, StreamOk, Wait, retry_decision, wait_for,
 };
 use crate::session::{SessionLog, new_session_id, retain_sessions};
 use crate::tools::{commit_patch, run_tool, unified_diff};
+use crate::web::{LiveNet, fetch_url, search_fixture, tool_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitKind {
@@ -36,12 +38,14 @@ pub enum ExitKind {
     Provider,
     Cancelled,
     Other,
+    /// A web or launch call is waiting for approval. The turn is not finished.
+    Waiting,
 }
 
 impl ExitKind {
     pub fn code(self) -> i32 {
         match self {
-            Self::Done => 0,
+            Self::Done | Self::Waiting => 0,
             Self::Other => 1,
             Self::Usage => 2,
             Self::Limit => 3,
@@ -63,6 +67,21 @@ pub enum GitStep {
 }
 
 type Restore = (Vec<String>, Vec<orchestre_protocol::KeptFile>, Vec<String>);
+
+enum Gated {
+    Done(crate::tools::ToolOutput),
+    Waiting,
+}
+
+fn use_helper_process() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy() == "orchestre")
+        })
+        .unwrap_or(false)
+}
 
 pub struct EngineConfig {
     pub homes: Homes,
@@ -106,6 +125,8 @@ pub struct Engine {
     denied_calls: std::collections::HashMap<String, String>,
     running: bool,
     approvals: ApprovalBook,
+    pending_tool: Option<(String, String, String)>,
+    paused_rest: Vec<(String, String, String)>,
     _workspace_lock: orchestre_win::FileLock,
 }
 
@@ -140,6 +161,12 @@ impl Engine {
         if let Some(v) = cfg.overrides.context_tokens {
             config.limits.context_tokens = v;
         }
+        if let Some(web) = cfg.overrides.web {
+            config.web = web;
+        }
+        if let Some(launch) = cfg.overrides.launch {
+            config.launch = launch;
+        }
         let _ = config::apply_repo(&mut config, &cfg.workspace, cfg.trusted && !cfg.eval);
         let price = config::price_for(&config.model, &cfg.homes.prices_file())
             .map_err(|e| e.to_string())?;
@@ -164,7 +191,7 @@ impl Engine {
         } else {
             None
         };
-        let prefix = build_prefix(instructions.as_deref());
+        let prefix = build_prefix_for(instructions.as_deref(), config.web, config.launch);
         let session_id = new_session_id(clock.as_ref());
         let mut log = SessionLog::create(&cfg.homes.sessions_dir(), &session_id)
             .map_err(|e| e.to_string())?;
@@ -187,6 +214,8 @@ impl Engine {
                 price: price.clone(),
                 limits: config.limits.clone(),
                 prefix_blob,
+                web: config.web,
+                launch: config.launch,
             }),
             &cfg.secrets,
         )
@@ -224,6 +253,8 @@ impl Engine {
             denied_calls: Default::default(),
             running: false,
             approvals: ApprovalBook::default(),
+            pending_tool: None,
+            paused_rest: Vec::new(),
             _workspace_lock: workspace_lock,
         };
         engine.record_git_status(&mut |_| {})?;
@@ -272,6 +303,8 @@ impl Engine {
             effort: started.effort.clone(),
             max_tokens: started.max_tokens,
             limits: started.limits.clone(),
+            web: started.web,
+            launch: started.launch,
             ..Config::default()
         };
         let approvals = ApprovalBook::from_events(log.events());
@@ -308,9 +341,12 @@ impl Engine {
             denied_calls: Default::default(),
             running: false,
             approvals,
+            pending_tool: None,
+            paused_rest: Vec::new(),
             _workspace_lock: workspace_lock,
         };
         engine.recompute();
+        engine.restore_pending();
         engine.record_git_status(&mut |_| {})?;
         Ok(engine)
     }
@@ -318,6 +354,11 @@ impl Engine {
     /// True when an approval is waiting for an answer. The daemon stays up for that.
     pub fn approval_waiting(&self) -> bool {
         self.approvals.has_open()
+    }
+
+    /// True when a model tool is paused for an approval and the turn should continue after the answer.
+    pub fn tool_paused(&self) -> bool {
+        self.pending_tool.is_some()
     }
 
     pub fn session_id(&self) -> &str {
@@ -553,7 +594,7 @@ impl Engine {
         text: &str,
         emit: &mut dyn FnMut(ServerMessage),
     ) -> Result<ExitKind, String> {
-        if self.running {
+        if self.running || self.pending_tool.is_some() {
             emit(ServerMessage::Live(LiveEvent::Error {
                 code: orchestre_protocol::ErrorCode::Busy,
                 message: "a turn is running".into(),
@@ -667,6 +708,9 @@ impl Engine {
     fn run_turn(&mut self, emit: &mut dyn FnMut(ServerMessage)) -> Result<ExitKind, String> {
         let mut max_tokens = self.max_tokens;
         let mut output_retried = false;
+        if let Some(kind) = self.resume_paused_tool(emit)? {
+            return Ok(kind);
+        }
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 self.finish_cancel(emit)?;
@@ -883,7 +927,8 @@ impl Engine {
             .collect();
         let sequential = calls.iter().any(|(_, name, _)| name == "apply_patch");
         let _ = sequential;
-        for (id, name, input_json) in calls {
+        for index in 0..calls.len() {
+            let (id, name, input_json) = calls[index].clone();
             if self.cancel.load(Ordering::SeqCst) {
                 self.append(
                     Event::ToolResult(ToolResult {
@@ -954,6 +999,25 @@ impl Engine {
                     status_ok: false,
                     denied: false,
                     file_change: None,
+                }
+            } else if matches!(name.as_str(), "web_search" | "web_fetch" | "launch_app") {
+                if !self.prefix.has_tool(&name) {
+                    crate::tools::ToolOutput {
+                        text: format!("error: bad_path: unknown tool {name}"),
+                        status_ok: false,
+                        denied: false,
+                        file_change: None,
+                    }
+                } else {
+                    match self.gated_tool(&id, &name, &input, emit)? {
+                        Gated::Done(output) => output,
+                        Gated::Waiting => {
+                            self.pending_tool =
+                                Some((id.clone(), name.clone(), input_json.clone()));
+                            self.paused_rest = calls[index + 1..].to_vec();
+                            return Ok(Some(ExitKind::Waiting));
+                        }
+                    }
                 }
             } else if !matches!(name.as_str(), "read" | "grep" | "glob" | "apply_patch") {
                 crate::tools::ToolOutput {
@@ -1302,6 +1366,291 @@ impl Engine {
             tool_calls_limit: self.config.limits.tool_calls,
             ..UsageSnapshot::default()
         }
+    }
+
+    fn restore_pending(&mut self) {
+        let mut open: Option<(String, String, String)> = None;
+        let mut decided = false;
+        for env in self.log.events() {
+            match &env.event {
+                Event::ToolStarted(tool)
+                    if matches!(
+                        tool.name.as_str(),
+                        "web_search" | "web_fetch" | "launch_app"
+                    ) =>
+                {
+                    open = Some((
+                        tool.tool_use_id.clone(),
+                        tool.name.clone(),
+                        tool.input.to_string(),
+                    ));
+                    decided = false;
+                }
+                Event::ToolResult(result) => {
+                    if open
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == &result.tool_use_id)
+                    {
+                        open = None;
+                    }
+                }
+                Event::PermissionDecision(_) => decided = true,
+                _ => {}
+            }
+        }
+        let _ = decided;
+        self.pending_tool = open;
+    }
+
+    fn resume_paused_tool(
+        &mut self,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<Option<ExitKind>, String> {
+        let Some((id, name, input_json)) = self.pending_tool.clone() else {
+            return Ok(None);
+        };
+        if self.approvals.has_open() {
+            return Ok(Some(ExitKind::Waiting));
+        }
+        self.pending_tool = None;
+        let input = serde_json::from_str(&input_json).unwrap_or(serde_json::json!({}));
+        let allowed = self.tool_was_allowed(&id);
+        let output = if allowed {
+            self.run_gated(&name, &input)?
+        } else {
+            crate::tools::ToolOutput {
+                text: "error: denied: this call was not approved".into(),
+                status_ok: false,
+                denied: true,
+                file_change: None,
+            }
+        };
+        if output.denied {
+            self.denied_calls
+                .entry(format!("{name}:{input}"))
+                .or_insert_with(|| output.text.clone());
+        }
+        if matches!(name.as_str(), "web_search" | "web_fetch") && output.status_ok {
+            self.approvals.clear_grants();
+        }
+        self.append(
+            Event::ToolResult(ToolResult {
+                tool_use_id: id,
+                status: if output.status_ok {
+                    ToolStatus::Ok
+                } else if output.denied {
+                    ToolStatus::Denied
+                } else {
+                    ToolStatus::Error
+                },
+                text: output.text,
+                full_output_blob: None,
+                duration_ms: 0,
+            }),
+            emit,
+        )?;
+        let rest = std::mem::take(&mut self.paused_rest);
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        // Remaining calls from the same model response still need to run.
+        let fake = StreamOk {
+            message_id: String::new(),
+            request_id: None,
+            content: rest
+                .into_iter()
+                .map(|(id, name, input_json)| ContentBlock::ToolUse {
+                    id,
+                    name,
+                    input_json,
+                })
+                .collect(),
+            stop_reason: "tool_use".into(),
+            usage: Usage::default(),
+        };
+        self.run_tools(&fake, emit)
+    }
+
+    fn tool_was_allowed(&self, tool_use_id: &str) -> bool {
+        let mut request_id = None;
+        for env in self.log.events() {
+            match &env.event {
+                Event::PermissionRequest(request) if request.tool_use_id == tool_use_id => {
+                    request_id = Some(request.request_id.clone());
+                }
+                Event::PermissionDecision(decision)
+                    if request_id.as_deref() == Some(decision.request_id.as_str()) =>
+                {
+                    return decision.decision == Decision::Allow;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn gated_tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &serde_json::Value,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<Gated, String> {
+        let action = match self.action_for(name, input) {
+            Ok(action) => action,
+            Err(text) => {
+                return Ok(Gated::Done(crate::tools::ToolOutput {
+                    text,
+                    status_ok: false,
+                    denied: false,
+                    file_change: None,
+                }));
+            }
+        };
+        match self.ask_approval(id, action, emit)? {
+            AskOutcome::Waiting { .. } => Ok(Gated::Waiting),
+            AskOutcome::Denied => Ok(Gated::Done(crate::tools::ToolOutput {
+                text: "error: denied: this call was not approved".into(),
+                status_ok: false,
+                denied: true,
+                file_change: None,
+            })),
+            AskOutcome::Allowed => Ok(Gated::Done(self.run_gated(name, input)?)),
+        }
+    }
+
+    fn action_for(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Result<PermissionAction, String> {
+        match name {
+            "web_search" => {
+                let query = input["query"].as_str().unwrap_or("").to_string();
+                if query.is_empty() {
+                    return Err("error: bad_path: the search query is empty".into());
+                }
+                Ok(PermissionAction {
+                    kind: ActionKind::WebSearch,
+                    title: format!("Search: {query}"),
+                    program: None,
+                    args: vec![query.clone()],
+                    cwd: None,
+                    url: None,
+                    warnings: vec!["The full query is shown. A query can carry text out.".into()],
+                })
+            }
+            "web_fetch" => {
+                let url = input["url"].as_str().unwrap_or("").to_string();
+                if url.is_empty() {
+                    return Err("error: bad_path: the URL is empty".into());
+                }
+                Ok(PermissionAction {
+                    kind: ActionKind::WebFetch,
+                    title: format!("Fetch: {url}"),
+                    program: None,
+                    args: Vec::new(),
+                    cwd: None,
+                    url: Some(url),
+                    warnings: vec![
+                        "The full URL is shown. A URL can carry text out. Page text is data."
+                            .into(),
+                    ],
+                })
+            }
+            "launch_app" => {
+                let registry = load_registry(&registry_path(&self.homes.roaming))
+                    .map_err(|e| format!("error: bad_path: {e}"))?;
+                let resolved = resolve_launch(&registry, &self.project, input)
+                    .map_err(|e| format!("error: bad_path: {e}"))?;
+                Ok(PermissionAction {
+                    kind: ActionKind::LaunchApp,
+                    title: format!("Launch {}", resolved.exe),
+                    program: Some(resolved.exe),
+                    args: resolved.args,
+                    cwd: Some(self.project.root.to_string_lossy().into_owned()),
+                    url: if resolved.target.starts_with("https://") {
+                        Some(resolved.target)
+                    } else {
+                        None
+                    },
+                    warnings: resolved.warnings,
+                })
+            }
+            _ => Err("error: bad_path: unknown tool".into()),
+        }
+    }
+
+    fn run_gated(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Result<crate::tools::ToolOutput, String> {
+        let result = match name {
+            "web_search" => search_fixture(input["query"].as_str().unwrap_or("")),
+            "web_fetch" => self.fetch_through_helper(input["url"].as_str().unwrap_or("")),
+            "launch_app" => {
+                let registry = load_registry(&registry_path(&self.homes.roaming))?;
+                let resolved = resolve_launch(&registry, &self.project, input)?;
+                if resolved.outside_workspace {
+                    return Ok(crate::tools::ToolOutput {
+                        text: "error: denied: the path is outside the workspace".into(),
+                        status_ok: false,
+                        denied: true,
+                        file_change: None,
+                    });
+                }
+                start_app(&resolved.exe, &resolved.args).map(|pid| {
+                    format!(
+                        "Started {} with arguments {:?}. Process {pid}. The app is not sandboxed.",
+                        resolved.exe, resolved.args
+                    )
+                })
+            }
+            _ => Err("unknown tool".into()),
+        };
+        Ok(match result {
+            Ok(text) => crate::tools::ToolOutput {
+                text,
+                status_ok: true,
+                denied: false,
+                file_change: None,
+            },
+            Err(text) => crate::tools::ToolOutput {
+                text: format!("error: {text}"),
+                status_ok: false,
+                denied: false,
+                file_change: None,
+            },
+        })
+    }
+
+    fn fetch_through_helper(&mut self, url: &str) -> Result<String, String> {
+        let page = if use_helper_process() {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let request = serde_json::json!({"op": "fetch", "url": url}).to_string();
+            let line =
+                orchestre_win::run_fetch_helper(&exe, &request).map_err(|e| e.to_string())?;
+            let value: serde_json::Value =
+                serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            if value["ok"] != true {
+                return Err(value["error"]
+                    .as_str()
+                    .unwrap_or("fetch failed")
+                    .to_string());
+            }
+            crate::web::FetchOk {
+                title: value["title"].as_str().unwrap_or("").to_string(),
+                url: value["url"].as_str().unwrap_or("").to_string(),
+                extract: value["extract"].as_str().unwrap_or("").to_string(),
+                body: value["body"].as_str().unwrap_or("").to_string(),
+            }
+        } else {
+            // Library tests do not ship the helper binary. The product path is the helper.
+            fetch_url(url, &LiveNet)?
+        };
+        let _ = self.log.write_blob(page.body.as_bytes());
+        Ok(tool_text(&page))
     }
 
     fn recompute(&mut self) {

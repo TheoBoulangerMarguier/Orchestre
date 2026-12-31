@@ -15,6 +15,8 @@ pub struct Config {
     pub refuse: Vec<String>,
     pub keep_days: u64,
     pub levers: crate::levers::Levers,
+    pub web: bool,
+    pub launch: bool,
 }
 
 impl Default for Config {
@@ -36,6 +38,8 @@ impl Default for Config {
             refuse: Vec::new(),
             keep_days: 30,
             levers: crate::levers::Levers::all_off(),
+            web: false,
+            launch: false,
         }
     }
 }
@@ -55,6 +59,20 @@ struct FileConfig {
     files: Option<FilesFile>,
     logs: Option<LogsFile>,
     levers: Option<LeversFile>,
+    web: Option<WebFile>,
+    launch: Option<LaunchFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebFile {
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchFile {
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -159,6 +177,12 @@ pub fn load_user(path: &Path) -> Result<Config, ConfigError> {
             .map_err(ConfigError::Message)?;
         crate::levers::refuse_if_on("local_adapter", levers.local_adapter.unwrap_or(false))
             .map_err(ConfigError::Message)?;
+    }
+    if let Some(web) = file.web {
+        config.web = web.enabled.unwrap_or(false);
+    }
+    if let Some(launch) = file.launch {
+        config.launch = launch.enabled.unwrap_or(false);
     }
     if prices::builtin(&config.model).is_none() {
         return Err(ConfigError::Message(format!(

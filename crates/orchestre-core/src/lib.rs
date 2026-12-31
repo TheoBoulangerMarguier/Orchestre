@@ -10,6 +10,7 @@ mod decode;
 mod eval;
 mod git;
 mod hash;
+mod launch;
 mod levers;
 mod local;
 mod names;
@@ -22,6 +23,7 @@ mod redact;
 mod session;
 mod symbols;
 mod tools;
+mod web;
 
 pub mod runtime;
 
@@ -38,10 +40,11 @@ pub use eval::{
 pub use git::{
     GitOutput, GitRequest, local_program_overrides as git_program_overrides, summarize_porcelain,
 };
+pub use launch::{load_registry, resolve_launch, start_app};
 pub use levers::{Levers, NAMES as LEVER_NAMES, refuse_if_on};
 pub use local::{LocalAdapter, local_failure_stops};
 pub use output::{filter_command_output, store_command_output, summarize_command_output};
-pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
+pub use prompt::{Prefix, build_prefix, build_prefix_for, build_request, request_bytes};
 pub use provider::{
     AnthropicProvider, CallFailure, FakeProvider, FakeReply, Provider, StreamOk, parse_sse,
     text_reply, tool_reply,
@@ -52,6 +55,7 @@ pub use runtime::{
 };
 pub use session::{LogError, SessionLog, delete_session, list_sessions, new_session_id};
 pub use symbols::symbol_map;
+pub use web::{address_blocked, fetch_url, helper_request, parse_fetch_url, search_fixture};
 
 pub fn provider_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     provider::new_cancel()

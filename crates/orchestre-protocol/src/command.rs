@@ -85,6 +85,12 @@ pub struct Overrides {
     pub wall_minutes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// Turn web tools on for this session. Absent uses the user config. Default is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<bool>,
+    /// Turn app launch on for this session. Absent uses the user config. Default is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

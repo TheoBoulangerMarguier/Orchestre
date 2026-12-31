@@ -75,6 +75,11 @@ impl ApprovalBook {
         self.denied.contains(hash)
     }
 
+    /// Drop session grants. Called after web content enters the session.
+    pub fn clear_grants(&mut self) {
+        self.grants.clear();
+    }
+
     pub fn remember_open(&mut self, request: PermissionRequest) {
         self.open.insert(request.request_id.clone(), request);
     }
@@ -133,11 +138,9 @@ pub fn scopes_for(kind: ActionKind) -> Vec<Scope> {
     match kind {
         // A shell or a network command is never granted for the rest of the session.
         ActionKind::Shell | ActionKind::NetworkShell => vec![Scope::Once],
-        ActionKind::Git
-        | ActionKind::WebSearch
-        | ActionKind::WebFetch
-        | ActionKind::LaunchApp
-        | ActionKind::Mcp => vec![Scope::Once, Scope::Session],
+        // Web calls and launches are approved one at a time. There is no session grant.
+        ActionKind::WebSearch | ActionKind::WebFetch | ActionKind::LaunchApp => vec![Scope::Once],
+        ActionKind::Git | ActionKind::Mcp => vec![Scope::Once, Scope::Session],
     }
 }
 

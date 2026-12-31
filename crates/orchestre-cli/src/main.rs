@@ -34,12 +34,22 @@ enum Commands {
         /// Use the scripted fake provider. Never calls a paid API.
         #[arg(long)]
         fake: bool,
+        /// Enable web tools for this session. Off unless set or the user config enables them.
+        #[arg(long)]
+        web: bool,
+        /// Enable app launch for this session. Off unless set or the user config enables them.
+        #[arg(long)]
+        launch: bool,
     },
     Chat {
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
         fake: bool,
+        #[arg(long)]
+        web: bool,
+        #[arg(long)]
+        launch: bool,
     },
     Resume {
         session_id: String,
@@ -77,6 +87,9 @@ enum Commands {
         #[arg(long)]
         fake: bool,
     },
+    /// Fetch helper. Reads one JSON request and writes one JSON response.
+    #[command(hide = true)]
+    WebHelper,
 }
 
 #[derive(Subcommand)]
@@ -102,8 +115,15 @@ fn main() {
             budget_usd,
             eval,
             fake,
-        } => run_once(task, workspace, budget_usd, eval, fake),
-        Commands::Chat { workspace, fake } => chat(workspace, fake),
+            web,
+            launch,
+        } => run_once(task, workspace, budget_usd, eval, fake, web, launch),
+        Commands::Chat {
+            workspace,
+            fake,
+            web,
+            launch,
+        } => chat(workspace, fake, web, launch),
         Commands::Resume { session_id, fake } => resume(&session_id, fake),
         Commands::Sessions { cmd } => sessions(cmd),
         Commands::Key { cmd } => key(cmd),
@@ -117,8 +137,18 @@ fn main() {
             ensure,
             fake,
         } => serve(stdio, ensure, fake),
+        Commands::WebHelper => web_helper(),
     };
     std::process::exit(code);
+}
+
+fn web_helper() -> i32 {
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return 1;
+    }
+    println!("{}", orchestre_core::helper_request(line.trim()));
+    0
 }
 
 fn eval(fake: bool, passes: u32, context_sweep: bool) -> i32 {
@@ -325,6 +355,8 @@ fn run_once(
     budget_usd: Option<f64>,
     eval: bool,
     fake: bool,
+    web: bool,
+    launch: bool,
 ) -> i32 {
     let workspace =
         workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
@@ -341,6 +373,8 @@ fn run_once(
             trusted,
             overrides: Overrides {
                 budget_usd,
+                web: web.then_some(true),
+                launch: launch.then_some(true),
                 ..Overrides::default()
             },
             secrets,
@@ -369,7 +403,7 @@ fn run_once(
     }
 }
 
-fn chat(workspace: Option<PathBuf>, fake: bool) -> i32 {
+fn chat(workspace: Option<PathBuf>, fake: bool, web: bool, launch: bool) -> i32 {
     let workspace =
         workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
     let (provider, secrets) = match provider(fake) {
@@ -383,7 +417,11 @@ fn chat(workspace: Option<PathBuf>, fake: bool) -> i32 {
             workspace,
             eval: false,
             trusted,
-            overrides: Overrides::default(),
+            overrides: Overrides {
+                web: web.then_some(true),
+                launch: launch.then_some(true),
+                ..Overrides::default()
+            },
             secrets,
         },
         provider,
@@ -687,6 +725,9 @@ fn answer_chat(
         .answer_approval(request_id, decision, scope, emit)
         .map_err(|err| format!("{err:?}"))?
     {
+        AskOutcome::Denied | AskOutcome::Allowed if engine.tool_paused() => {
+            engine.continue_turn(emit)
+        }
         AskOutcome::Denied => {
             eprintln!("denied");
             Ok(ExitKind::Done)

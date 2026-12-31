@@ -1,6 +1,6 @@
 # Protocol changes
 
-Changes and additions relative to the accepted spec (`protocol-and-process.md`, 30 December 2026). The code in `crates/orchestre-protocol` is the exact wire format. The current version is 1.1.
+Changes and additions relative to the accepted spec (`protocol-and-process.md`, 30 December 2026). The code in `crates/orchestre-protocol` is the exact wire format. The current version is 1.2.
 
 ## 1.0 (31 December 2026): first implementation
 
@@ -47,6 +47,13 @@ Additions to the spec:
 - `answer` is handled. The first answer wins. A later answer returns `already_decided`. An allowed git request then runs.
 - New durable events `git_status` (`summary`) and `git_finished` (`request_id`, `title`, `code`, `text`). Clients that do not know these types ignore them.
 - The protocol minor is 1. A 1.0 client can still connect. It will not send `git_action`.
+
+## 1.2 (31 December 2026): web and launch at session start
+
+- `start_session` overrides may include `web` and `launch`. Absent means the user config. The default is off.
+- `session_started` records `web` and `launch`. An old log omits them, and a reader treats that as off.
+- A web or launch tool asks for approval. The request shows the full query, the URL, or the resolved executable and arguments. The only scope is `once`. After `answer`, the paused turn continues.
+- The protocol minor is 2. A 1.1 client can still connect. It will not send the new override fields.
 
 ## MS5 (31 December 2026)
 

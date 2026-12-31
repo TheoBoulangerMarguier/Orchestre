@@ -3,6 +3,7 @@
 //! On Windows these call Win32. On Linux they are a stand-in so the core can be
 //! tested; that stand-in is not a security boundary.
 
+mod confine;
 mod creds;
 mod daemon;
 mod dirs;
@@ -13,6 +14,7 @@ mod names;
 mod pipe;
 pub mod spawn;
 
+pub use confine::{process_in_appcontainer, run_fetch_helper};
 pub use creds::{
     CredentialStore, FileCredentialStore, api_key_target, default_store, test_api_key_target,
 };

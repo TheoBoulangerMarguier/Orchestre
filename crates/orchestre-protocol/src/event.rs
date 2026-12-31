@@ -121,6 +121,12 @@ pub struct SessionStarted {
     pub limits: Limits,
     /// Hash of the blob holding the frozen system prompt and tool list.
     pub prefix_blob: String,
+    /// Web tools were enabled when this session started. Old logs omit this.
+    #[serde(default)]
+    pub web: bool,
+    /// App launch was enabled when this session started. Old logs omit this.
+    #[serde(default)]
+    pub launch: bool,
 }
 
 /// Dollars per million tokens.

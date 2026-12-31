@@ -20,7 +20,7 @@ pub use live::{ErrorCode, LiveEvent, SessionInfo, Status, UsageSnapshot};
 /// Clients and the orchestrator refuse to talk when this differs.
 pub const PROTOCOL_MAJOR: u32 = 1;
 /// A newer minor only adds fields and message types, which the other side ignores.
-pub const PROTOCOL_MINOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 2;
 /// Schema version of a session log line.
 pub const LOG_VERSION: u32 = 1;
 /// A longer line closes the connection.
