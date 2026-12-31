@@ -332,6 +332,19 @@ impl Engine {
     ) -> Result<AskOutcome, String> {
         let action = strip_action(&action);
         let hash = action_hash(&action);
+        if self.approvals.denied(&hash) {
+            // A refused action is not asked again. The log still records the refusal.
+            let request = PermissionRequest {
+                request_id: new_request_id(),
+                turn: self.turn,
+                tool_use_id: tool_use_id.to_string(),
+                scopes: scopes_for(action.kind),
+                hash: hash.clone(),
+                action,
+            };
+            self.append(Event::PermissionRequest(request.clone()), emit)?;
+            return self.finish_answer(&request, Decision::Deny, Scope::Once, "policy", emit);
+        }
         if self.approvals.granted(&hash) {
             let request_id = new_request_id();
             let request = PermissionRequest {
