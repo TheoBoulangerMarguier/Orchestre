@@ -132,23 +132,45 @@ fn eval(fake: bool, passes: u32) -> i32 {
 
 fn serve(stdio: bool, fake: bool) -> i32 {
     if !stdio {
-        match orchestre_win::serve_pipe() {
-            Ok(stream) => {
+        match orchestre_win::listen_pipe() {
+            Ok(mut server) => {
                 eprintln!(
                     "protocol pipe {}",
                     orchestre_win::pipe_name().unwrap_or_default()
                 );
-                match stream.try_clone() {
-                    Ok(writer) => {
-                        let reader = std::io::BufReader::new(stream);
-                        return protocol::serve_stream(reader, writer, fake);
-                    }
-                    Err(err) => {
-                        eprintln!("named pipe not ready ({err}); using stdio");
+                let mut state = protocol::ServeState::new(fake);
+                loop {
+                    let stream = match server.accept() {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            eprintln!("named pipe accept failed ({err})");
+                            return 1;
+                        }
+                    };
+                    match stream.try_clone() {
+                        Ok(writer) => {
+                            let reader = std::io::BufReader::new(stream);
+                            let code = protocol::serve_client(reader, writer, &mut state, false);
+                            server.disconnect();
+                            if code != 0 {
+                                return code;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("named pipe not ready ({err})");
+                            server.disconnect();
+                            return 1;
+                        }
                     }
                 }
             }
             Err(err) => {
+                // A Windows pipe name means this platform has a pipe. A second
+                // daemon must not fall back to stdio and pretend it started.
+                if orchestre_win::pipe_name().is_some() {
+                    eprintln!("named pipe not ready ({err})");
+                    return 1;
+                }
                 eprintln!("named pipe not ready ({err}); using stdio");
             }
         }

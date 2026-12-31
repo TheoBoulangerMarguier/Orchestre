@@ -89,9 +89,62 @@ impl PipeStream {
 /// Create the pipe, wait for one client, and return the connected stream.
 /// Fails when the platform has no pipe or the pipe cannot be created.
 pub fn serve_pipe() -> io::Result<PipeStream> {
+    listen_pipe()?.accept()
+}
+
+/// The named-pipe server. The handle stays open between clients so a second
+/// daemon cannot take the name while this process is waiting for the next client.
+pub struct PipeServer {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    connected: bool,
+}
+
+impl PipeServer {
+    /// Wait for the next client. Call [`PipeServer::disconnect`] after that client leaves.
+    pub fn accept(&mut self) -> io::Result<PipeStream> {
+        #[cfg(windows)]
+        {
+            windows_accept(self)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "named pipes are not available",
+            ))
+        }
+    }
+
+    /// Drop the current client so the next `accept` can wait again.
+    pub fn disconnect(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.connected {
+                unsafe {
+                    windows_sys::Win32::System::Pipes::DisconnectNamedPipe(self.handle);
+                }
+                self.connected = false;
+            }
+        }
+    }
+}
+
+impl Drop for PipeServer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Create the user pipe and keep it. Fails when the platform has no pipe.
+pub fn listen_pipe() -> io::Result<PipeServer> {
     #[cfg(windows)]
     {
-        windows_serve()
+        windows_listen()
     }
     #[cfg(not(windows))]
     {
@@ -154,7 +207,7 @@ fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn windows_serve() -> io::Result<PipeStream> {
+fn windows_listen() -> io::Result<PipeServer> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -213,11 +266,23 @@ fn windows_serve() -> io::Result<PipeStream> {
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    if let Err(err) = windows_connect(handle) {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-        return Err(err);
+    Ok(PipeServer {
+        handle,
+        connected: false,
+    })
+}
+
+#[cfg(windows)]
+fn windows_accept(server: &mut PipeServer) -> io::Result<PipeStream> {
+    if server.connected {
+        return Err(io::Error::other("pipe already has a client"));
     }
-    Ok(PipeStream { handle })
+    // The pipe was created with FILE_FLAG_OVERLAPPED, so ConnectNamedPipe needs
+    // an OVERLAPPED structure. A null pointer is the synchronous path.
+    windows_connect(server.handle)?;
+    server.connected = true;
+    // The stream gets its own handle so dropping the client does not close the server.
+    windows_clone(server.handle)
 }
 
 #[cfg(windows)]

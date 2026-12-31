@@ -1,7 +1,8 @@
-//! Protocol 1.0 endpoint. One JSON object per line.
+//! Protocol endpoint. One JSON object per line.
 //!
 //! The GUI uses this on a named pipe, or on stdio when the pipe is not ready.
 //! A turn runs on a worker so `cancel` can arrive while the model is streaming.
+//! Closing a pipe client leaves the turn running so the next client can attach.
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,36 +18,76 @@ use orchestre_protocol::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, ServerMessage, SessionInfo,
 };
 
+/// Session state that outlives one client. Closing the client does not cancel a turn.
+pub struct ServeState {
+    engine: Option<Engine>,
+    session_id: Option<String>,
+    running: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    done_tx: mpsc::Sender<Engine>,
+    done_rx: mpsc::Receiver<Engine>,
+    fake: bool,
+}
+
+impl ServeState {
+    pub fn new(fake: bool) -> Self {
+        let (done_tx, done_rx) = mpsc::channel();
+        Self {
+            engine: None,
+            session_id: None,
+            running: Arc::new(AtomicBool::new(false)),
+            cancel: orchestre_core::provider_cancel(),
+            done_tx,
+            done_rx,
+            fake,
+        }
+    }
+
+    fn reclaim(&mut self) {
+        if let Ok(finished) = self.done_rx.try_recv() {
+            self.session_id = Some(finished.session_id().to_string());
+            self.engine = Some(finished);
+            self.running.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 pub fn serve_stdio(fake: bool) -> i32 {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     serve_stream(stdin.lock(), stdout, fake)
 }
 
-pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
+pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(input: R, output: W, fake: bool) -> i32 {
+    let mut state = ServeState::new(fake);
+    // Stdio has one client. When that stream ends, the process is done, so cancel the turn.
+    serve_client(input, output, &mut state, true)
+}
+
+/// Serve one client. When `cancel_on_disconnect` is false, a running turn keeps going.
+pub fn serve_client<R: BufRead, W: Write + Send + 'static>(
     mut input: R,
     output: W,
-    fake: bool,
+    state: &mut ServeState,
+    cancel_on_disconnect: bool,
 ) -> i32 {
     let out = Arc::new(Mutex::new(output));
     let mut hello = false;
-    let mut engine: Option<Engine> = None;
-    let running = Arc::new(AtomicBool::new(false));
-    let cancel = orchestre_core::provider_cancel();
-    let (done_tx, done_rx) = mpsc::channel::<Engine>();
+    let fake = state.fake;
 
     loop {
-        if let Ok(finished) = done_rx.try_recv() {
-            engine = Some(finished);
-            running.store(false, Ordering::SeqCst);
-        }
+        state.reclaim();
         let mut line = String::new();
         match input.read_line(&mut line) {
             Ok(0) => {
-                cancel.store(true, Ordering::SeqCst);
-                if running.load(Ordering::SeqCst) {
-                    let _ = done_rx.recv();
-                    running.store(false, Ordering::SeqCst);
+                if cancel_on_disconnect {
+                    state.cancel.store(true, Ordering::SeqCst);
+                    if state.running.load(Ordering::SeqCst) {
+                        if let Ok(finished) = state.done_rx.recv() {
+                            state.engine = Some(finished);
+                        }
+                        state.running.store(false, Ordering::SeqCst);
+                    }
                 }
                 break;
             }
@@ -147,7 +188,7 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 overrides,
                 trust,
             } => {
-                if running.load(Ordering::SeqCst) {
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
@@ -199,11 +240,12 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                     },
                     provider,
                     Box::new(SystemClock),
-                    cancel.clone(),
+                    state.cancel.clone(),
                 ) {
                     Ok(started) => {
-                        attach(&out, &started, 0);
-                        engine = Some(started);
+                        state.session_id = Some(started.session_id().to_string());
+                        attach(&out, &started, 0, false);
+                        state.engine = Some(started);
                     }
                     Err(message) => write_live(
                         &out,
@@ -219,29 +261,21 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 }
             }
             Command::ResumeSession { session_id } => {
-                resume_or_attach(&out, &mut engine, &running, fake, &cancel, &session_id, 0);
+                resume_or_attach(&out, state, &session_id, 0);
             }
             Command::Attach {
                 session_id,
                 after_seq,
             } => {
-                resume_or_attach(
-                    &out,
-                    &mut engine,
-                    &running,
-                    fake,
-                    &cancel,
-                    &session_id,
-                    after_seq,
-                );
+                resume_or_attach(&out, state, &session_id, after_seq);
             }
             Command::SendMessage { text } => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(mut current) = engine.take() else {
+                let Some(mut current) = state.engine.take() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -251,10 +285,11 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                     );
                     continue;
                 };
-                running.store(true, Ordering::SeqCst);
-                cancel.store(false, Ordering::SeqCst);
+                state.session_id = Some(current.session_id().to_string());
+                state.running.store(true, Ordering::SeqCst);
+                state.cancel.store(false, Ordering::SeqCst);
                 let out_thread = out.clone();
-                let done = done_tx.clone();
+                let done = state.done_tx.clone();
                 thread::spawn(move || {
                     let mut emit = |msg: ServerMessage| write_msg(&out_thread, &msg);
                     let _ = current.send_message(&text, &mut emit);
@@ -262,12 +297,12 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 });
             }
             Command::Continue => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(current) = engine.as_mut() else {
+                let Some(current) = state.engine.as_mut() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -281,15 +316,15 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 let _ = current.continue_turn(&mut emit);
             }
             Command::Cancel => {
-                cancel.store(true, Ordering::SeqCst);
+                state.cancel.store(true, Ordering::SeqCst);
             }
             Command::RejectTurn { turn } => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(current) = engine.as_mut() else {
+                let Some(current) = state.engine.as_mut() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -303,12 +338,12 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 let _ = current.reject_turn(turn, &mut emit);
             }
             Command::RaiseBudget { limit, value } => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(current) = engine.as_mut() else {
+                let Some(current) = state.engine.as_mut() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -326,12 +361,12 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 decision,
                 scope,
             } => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(current) = engine.as_mut() else {
+                let Some(current) = state.engine.as_mut() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -387,12 +422,12 @@ pub fn serve_stream<R: BufRead, W: Write + Send + 'static>(
                 remote,
                 branch,
             } => {
-                reclaim(&mut engine, &running, &done_rx);
-                if running.load(Ordering::SeqCst) {
+                state.reclaim();
+                if state.running.load(Ordering::SeqCst) {
                     write_busy(&out);
                     continue;
                 }
-                let Some(current) = engine.as_mut() else {
+                let Some(current) = state.engine.as_mut() else {
                     write_live(
                         &out,
                         LiveEvent::Error {
@@ -461,28 +496,29 @@ fn git_request(
     }
 }
 
-fn reclaim(engine: &mut Option<Engine>, running: &AtomicBool, done_rx: &mpsc::Receiver<Engine>) {
-    if let Ok(finished) = done_rx.try_recv() {
-        *engine = Some(finished);
-        running.store(false, Ordering::SeqCst);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn resume_or_attach(
     out: &Arc<Mutex<impl Write>>,
-    engine: &mut Option<Engine>,
-    running: &AtomicBool,
-    fake: bool,
-    cancel: &Arc<AtomicBool>,
+    state: &mut ServeState,
     session_id: &str,
     after_seq: u64,
 ) {
-    if running.load(Ordering::SeqCst) {
-        write_busy(out);
+    state.reclaim();
+    if state.running.load(Ordering::SeqCst) {
+        // The worker holds the engine. Replay the log so a reconnecting client can catch up.
+        if state.session_id.as_deref() == Some(session_id) {
+            replay_from_disk(out, session_id, after_seq, true);
+        } else {
+            write_busy(out);
+        }
         return;
     }
-    let (provider, secrets) = match make_provider(fake) {
+    if let Some(current) = state.engine.as_ref()
+        && current.session_id() == session_id
+    {
+        attach(out, current, after_seq, false);
+        return;
+    }
+    let (provider, secrets) = match make_provider(state.fake) {
         Ok(v) => v,
         Err(message) => {
             write_live(
@@ -500,12 +536,13 @@ fn resume_or_attach(
         session_id,
         provider,
         Box::new(SystemClock),
-        cancel.clone(),
+        state.cancel.clone(),
         secrets,
     ) {
         Ok(resumed) => {
-            attach(out, &resumed, after_seq);
-            *engine = Some(resumed);
+            attach(out, &resumed, after_seq, false);
+            state.session_id = Some(resumed.session_id().to_string());
+            state.engine = Some(resumed);
         }
         Err(message) => write_live(
             out,
@@ -517,7 +554,7 @@ fn resume_or_attach(
     }
 }
 
-fn attach(out: &Arc<Mutex<impl Write>>, engine: &Engine, after_seq: u64) {
+fn attach(out: &Arc<Mutex<impl Write>>, engine: &Engine, after_seq: u64, running: bool) {
     let last_seq = engine.events().last().map(|e| e.seq).unwrap_or(0);
     write_live(
         out,
@@ -526,12 +563,58 @@ fn attach(out: &Arc<Mutex<impl Write>>, engine: &Engine, after_seq: u64) {
             workspace: engine.project.root.to_string_lossy().into_owned(),
             trusted: engine.trusted,
             last_seq,
-            running: false,
+            running,
         },
     );
     for event in engine.events() {
         if event.seq > after_seq {
             write_msg(out, &ServerMessage::Durable(Box::new(event.clone())));
+        }
+    }
+}
+
+fn replay_from_disk(out: &Arc<Mutex<impl Write>>, session_id: &str, after_seq: u64, running: bool) {
+    let path = default_engine_homes()
+        .sessions_dir()
+        .join(session_id)
+        .join("events.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        write_live(
+            out,
+            LiveEvent::Error {
+                code: ErrorCode::UnknownSession,
+                message: "that session could not be read".into(),
+            },
+        );
+        return;
+    };
+    let mut events = Vec::new();
+    let mut workspace = String::new();
+    let mut trusted = false;
+    for line in text.lines() {
+        let Ok(env) = serde_json::from_str::<Envelope>(line) else {
+            continue;
+        };
+        if let Event::SessionStarted(started) = &env.event {
+            workspace = started.workspace.clone();
+            trusted = started.trusted;
+        }
+        events.push(env);
+    }
+    let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    write_live(
+        out,
+        LiveEvent::SessionAttached {
+            session_id: session_id.to_string(),
+            workspace,
+            trusted,
+            last_seq,
+            running,
+        },
+    );
+    for event in events {
+        if event.seq > after_seq {
+            write_msg(out, &ServerMessage::Durable(Box::new(event)));
         }
     }
 }
@@ -581,12 +664,15 @@ fn session_info(root: &std::path::Path, id: &str) -> Option<SessionInfo> {
 
 fn make_provider(fake: bool) -> Result<(Box<dyn Provider>, Vec<String>), String> {
     if fake || std::env::var_os("ORCHESTRE_FAKE").is_some() {
-        return Ok((
-            Box::new(FakeProvider::new(vec![FakeReply::Ok(text_reply(
-                "The fake provider is in use. No paid API was called.",
-            ))])),
-            Vec::new(),
-        ));
+        let mut replies = Vec::new();
+        // Tests set this so a turn stays open long enough to close the client.
+        if std::env::var_os("ORCHESTRE_FAKE_HANG").is_some() {
+            replies.push(FakeReply::HangUntilCancel);
+        }
+        replies.push(FakeReply::Ok(text_reply(
+            "The fake provider is in use. No paid API was called.",
+        )));
+        return Ok((Box::new(FakeProvider::new(replies)), Vec::new()));
     }
     let store = orchestre_core::default_key_store();
     match orchestre_core::load_api_key(store.as_ref(), orchestre_win::api_key_target()) {
