@@ -5,6 +5,7 @@ mod bench;
 mod cascade;
 mod classify;
 mod clock;
+mod command;
 mod compact;
 mod config;
 mod decode;
@@ -35,6 +36,7 @@ pub use bench::{CorrelateBudget, CorrelateReport, cached_tables, correlate, spea
 pub use cascade::{cascade_efforts, should_escalate};
 pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
+pub use command::{check_command, permission_action as command_permission, run_command};
 pub use compact::{handoff_text, structured_summary};
 pub use config::{Config, ConfigError};
 pub use docs::{

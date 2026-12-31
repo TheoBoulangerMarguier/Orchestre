@@ -4,7 +4,7 @@ MCP servers start as names and one-line descriptions. The tool list is sorted an
 
 Session start reads names and one-line descriptions from config. It does not start a local server, run `initialize`, or call `tools/list`. That holds in an untrusted folder and in eval. After approval, `mcp_load` starts the server and the schema is appended as a message. The call goes through `mcp_dispatch`. The tool list does not change. The dispatcher checks arguments. A session grant is bound to those arguments. The approval title shows the real tool name.
 
-A local MCP server starts on the existing spawn path, with a cleared environment. A server marked as needing network stays undecided and is not started. MCP config must not contain secrets. Eval mode denies MCP calls. The model still has no shell and no git tool.
+A local MCP server starts on the existing spawn path, with a cleared environment. A server marked as needing network stays undecided and is not started. MCP config must not contain secrets. Eval mode denies MCP calls. The model has no git tool. A model command needs approval and is not a Windows sandbox.
 
 `doc_search` and `doc_lookup` read the local index. Lookup returns the signature and doc comment unchanged. After a source change, lookup returns the new signature. SP8 picked the live workspace source; see `docs/sp8.md`.
 

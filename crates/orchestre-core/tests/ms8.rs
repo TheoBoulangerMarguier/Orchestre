@@ -33,7 +33,7 @@ fn default_prefix_keeps_doc_tools_and_omits_mcp_until_configured() {
     assert!(prefix.has_tool("doc_search"));
     assert!(prefix.has_tool("doc_lookup"));
     assert!(!prefix.has_tool("mcp_dispatch"));
-    assert!(!prefix.has_tool("shell"));
+    assert!(prefix.has_tool("shell"));
 }
 
 #[test]

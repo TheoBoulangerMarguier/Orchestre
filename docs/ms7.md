@@ -10,6 +10,6 @@ On Windows the fetch helper runs in an AppContainer with only the `internetClien
 
 Search uses a fixture backend. No live search backend is called. A backend that needs a key or money stays on hold.
 
-An app launch uses a registry the user writes at `%APPDATA%\Orchestre\apps.toml`. The executable path is absolute and the argument template is fixed. The model supplies only an app id and a workspace path or an `https` URL. The launched app is not sandboxed. It runs with normal Windows permissions. Approval is consent, not containment. The agent's shell does not get this access. The model still has no shell and no git tool.
+An app launch uses a registry the user writes at `%APPDATA%\Orchestre\apps.toml`. The executable path is absolute and the argument template is fixed. The model supplies only an app id and a workspace path or an `https` URL. The launched app is not sandboxed. It runs with normal Windows permissions. Approval is consent, not containment. The command path is separate, and it is not a Windows sandbox. The model has no git tool.
 
 SP6 and SP7 are tests. They do not change accounts, firewall rules, or profile permissions on a user PC.

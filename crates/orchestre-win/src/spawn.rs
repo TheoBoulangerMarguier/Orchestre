@@ -97,6 +97,16 @@ fn push_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 
 /// Start `program`, wait for it, and collect output. Cancel ends the job.
 pub fn run_child(req: &SpawnRequest<'_>, cancel: &AtomicBool) -> Result<SpawnOutput, SpawnError> {
+    run_child_for(req, cancel, Duration::from_secs(30))
+}
+
+/// Same spawn path as [`run_child`], with a caller-chosen time limit.
+/// A build or a test can need longer than the default 30 seconds.
+pub fn run_child_for(
+    req: &SpawnRequest<'_>,
+    cancel: &AtomicBool,
+    limit: Duration,
+) -> Result<SpawnOutput, SpawnError> {
     let job = Job::create()?;
     let mut cmd = Command::new(req.program);
     cmd.args(req.args)
@@ -150,13 +160,13 @@ pub fn run_child(req: &SpawnRequest<'_>, cancel: &AtomicBool) -> Result<SpawnOut
         if let Some(status) = child.try_wait()? {
             break Ok(status.code());
         }
-        if started.elapsed() > Duration::from_secs(30) {
+        if started.elapsed() > limit {
             let _ = job.terminate();
             let _ = child.kill();
             let _ = child.wait();
             break Err(SpawnError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "child ran longer than 30 seconds",
+                "child ran longer than the time limit",
             )));
         }
         std::thread::sleep(Duration::from_millis(20));

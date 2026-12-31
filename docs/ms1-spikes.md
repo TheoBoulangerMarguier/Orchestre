@@ -22,6 +22,6 @@ Decision: MS2 proceeds with the fake provider. The 80% cache-read share stays on
 
 **Not passed.** The full promise needs two local accounts, a firewall rule, and a read fence. Creating those on the user's PC needs a separate approval. On `windows-latest` the spike records whether the runner can create a throwaway local account. The same Windows CI run executed that probe. That is not the two-account sandbox.
 
-Decision: no model-driven shell ships until SP1 either passes or the user chooses a weaker promise. MS3 may build the spawn path and approvals, but it must not claim network-off or a profile read fence until SP1 passes.
+Decision: SP1 has not passed. On 31 December 2026 the user chose the command path: each model command needs approval, and writes stay inside the project. That choice is not the two-account sandbox. It must not claim network-off or a profile read fence.
 
 Bring to the user: SP1 has not passed. Options stay the ones in the open questions: add another control, try AppContainer, keep write confinement and ask before each command, or accept a named gap.
