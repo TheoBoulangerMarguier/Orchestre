@@ -28,6 +28,9 @@ pub struct SpawnRequest<'a> {
     pub args: &'a [&'a str],
     pub cwd: &'a Path,
     pub stdin: Option<&'a [u8]>,
+    /// Added after the allowlist. The sandboxed spawn path passes none.
+    /// Orchestrator git uses this for the user's home and credential socket.
+    pub extra_env: &'a [(&'a str, &'a str)],
 }
 
 #[derive(Debug)]
@@ -102,6 +105,9 @@ pub fn run_child(req: &SpawnRequest<'_>, cancel: &AtomicBool) -> Result<SpawnOut
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in child_env() {
+        cmd.env(key, value);
+    }
+    for (key, value) in req.extra_env {
         cmd.env(key, value);
     }
     #[cfg(unix)]
