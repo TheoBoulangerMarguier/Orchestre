@@ -46,6 +46,8 @@ pub trait Provider: Send + Sync {
 pub struct FakeProvider {
     pub replies: Mutex<Vec<FakeReply>>,
     pub bodies: Mutex<Vec<Vec<u8>>>,
+    /// Set when a `HangUntilCancel` reply is waiting, so a test can cancel after the hang starts.
+    pub hanging: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -60,6 +62,7 @@ impl FakeProvider {
         Self {
             replies: Mutex::new(replies),
             bodies: Mutex::new(Vec::new()),
+            hanging: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -90,7 +93,24 @@ impl Provider for FakeProvider {
             }
             FakeReply::Fail(fail) => Err(Box::new(fail)),
             FakeReply::HangUntilCancel => {
+                self.hanging.store(true, Ordering::SeqCst);
+                // A missed cancel must fail the test. Waiting forever holds the whole CI job.
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
                 while !cancel.load(Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        self.hanging.store(false, Ordering::SeqCst);
+                        return Err(Box::new(CallFailure {
+                            class: "fake_hang_timeout".into(),
+                            http_status: None,
+                            error_type: None,
+                            message: Some("hang was not cancelled".into()),
+                            request_id: None,
+                            retry_after_seconds: None,
+                            should_retry: Some(false),
+                            usage: None,
+                            estimated: false,
+                        }));
+                    }
                     clock.sleep(Duration::from_millis(10));
                     if clock.unix_millis() == 0 {
                         break;
@@ -98,6 +118,7 @@ impl Provider for FakeProvider {
                     // System clock: wait a little so cancel can arrive.
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                self.hanging.store(false, Ordering::SeqCst);
                 Err(Box::new(CallFailure {
                     class: "cancelled".into(),
                     http_status: None,
