@@ -147,20 +147,24 @@ fn second_daemon_does_not_start() {
 fn ensure_starts_the_daemon() {
     let _pipe_guard = lock_user_pipe();
     let home = tempfile_dir();
+    let serve_log = home.join("serve.log");
+    let started = Instant::now();
     let ensured = Command::new(env!("CARGO_BIN_EXE_orchestre"))
         .args(["serve", "--ensure", "--fake"])
         .env("ORCHESTRE_HOME", &home)
+        .env("ORCHESTRE_SERVE_LOG", &serve_log)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .expect("ensure");
+    let ensure_elapsed = started.elapsed();
+    let err = String::from_utf8_lossy(&ensured.stderr).into_owned();
     assert!(
         ensured.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ensured.stderr)
+        "ensure exited {} after {ensure_elapsed:?}\n{err}",
+        ensured.status
     );
-    let err = String::from_utf8_lossy(&ensured.stderr);
     let pipe = err
         .lines()
         .find_map(|line| line.strip_prefix("protocol pipe "))
@@ -169,7 +173,8 @@ fn ensure_starts_the_daemon() {
         .to_string();
     assert!(!pipe.is_empty(), "{err}");
 
-    let (mut stdin, mut stdout) = connect(&pipe);
+    let (mut stdin, mut stdout) =
+        connect_or_report(&pipe, &ensured.status, &err, ensure_elapsed, &serve_log);
     writeln!(
         stdin,
         r#"{{"type":"hello","data":{{"major":1,"minor":1,"client":"ensure"}}}}"#
@@ -444,6 +449,35 @@ fn git_repo(home: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn connect(pipe: &str) -> (std::fs::File, BufReader<std::fs::File>) {
+    match try_connect(pipe) {
+        Ok(pair) => pair,
+        Err(err) => panic!("connect {pipe}: {err}"),
+    }
+}
+
+/// Same 5 second connect as the other tests. On failure, keep the starter
+/// result and the daemon log so a missing pipe is not silent.
+fn connect_or_report(
+    pipe: &str,
+    status: &std::process::ExitStatus,
+    starter_stderr: &str,
+    ensure_elapsed: Duration,
+    serve_log: &std::path::Path,
+) -> (std::fs::File, BufReader<std::fs::File>) {
+    match try_connect(pipe) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let daemon = std::fs::read_to_string(serve_log).unwrap_or_else(|read_err| {
+                format!("(no daemon log at {}: {read_err})", serve_log.display())
+            });
+            panic!(
+                "connect {pipe}: {err}\nensure exited {status} after {ensure_elapsed:?}\nstarter stderr:\n{starter_stderr}\ndaemon stderr:\n{daemon}"
+            );
+        }
+    }
+}
+
+fn try_connect(pipe: &str) -> std::io::Result<(std::fs::File, BufReader<std::fs::File>)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match std::fs::OpenOptions::new()
@@ -452,13 +486,13 @@ fn connect(pipe: &str) -> (std::fs::File, BufReader<std::fs::File>) {
             .open(pipe)
         {
             Ok(file) => {
-                let writer = file.try_clone().unwrap();
-                return (writer, BufReader::new(file));
+                let writer = file.try_clone()?;
+                return Ok((writer, BufReader::new(file)));
             }
             Err(_) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(err) => panic!("connect {pipe}: {err}"),
+            Err(err) => return Err(err),
         }
     }
 }

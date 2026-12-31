@@ -164,16 +164,17 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 const STARTUP: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
+    install_serve_log();
     if ensure {
         return ensure_daemon(fake);
     }
     if !stdio {
         match orchestre_win::listen_pipe() {
             Ok(mut server) => {
-                eprintln!(
+                serve_note(&format!(
                     "protocol pipe {}",
                     orchestre_win::pipe_name().unwrap_or_default()
-                );
+                ));
                 let mut state = protocol::ServeState::new(fake);
                 let mut idle_since = std::time::Instant::now();
                 let mut saw_client = false;
@@ -193,7 +194,7 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                                 continue;
                             }
                             Err(err) => {
-                                eprintln!("named pipe accept failed ({err})");
+                                serve_note(&format!("named pipe accept failed ({err})"));
                                 return 1;
                             }
                         };
@@ -209,7 +210,7 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                             }
                         }
                         Err(err) => {
-                            eprintln!("named pipe not ready ({err})");
+                            serve_note(&format!("named pipe not ready ({err})"));
                             server.disconnect();
                             return 1;
                         }
@@ -220,14 +221,45 @@ fn serve(stdio: bool, ensure: bool, fake: bool) -> i32 {
                 // A Windows pipe name means this platform has a pipe. A second
                 // daemon must not fall back to stdio and pretend it started.
                 if orchestre_win::pipe_name().is_some() {
-                    eprintln!("named pipe not ready ({err})");
+                    serve_note(&format!("named pipe not ready ({err})"));
                     return 1;
                 }
-                eprintln!("named pipe not ready ({err}); using stdio");
+                serve_note(&format!("named pipe not ready ({err}); using stdio"));
             }
         }
     }
     protocol::serve_stdio(fake)
+}
+
+/// Copy daemon stderr to `ORCHESTRE_SERVE_LOG` when that variable is set.
+/// The detached process has no console, so a failed start is otherwise silent.
+fn install_serve_log() {
+    let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG") else {
+        return;
+    };
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "panic: {info}");
+        }
+    }));
+}
+
+fn serve_note(message: &str) {
+    eprintln!("{message}");
+    let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
 }
 
 fn client_left(err: &std::io::Error) -> bool {
@@ -255,37 +287,16 @@ fn ensure_daemon(fake: bool) -> i32 {
             return 1;
         }
     };
-    let mut command = std::process::Command::new(exe);
-    command.arg("serve");
+    let mut args = vec!["serve"];
     if fake || std::env::var_os("ORCHESTRE_FAKE").is_some() {
-        command.arg("--fake");
+        args.push("--fake");
     }
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // The daemon must outlive this starter. It is not a child the GUI waits on.
-        // Break away from a parent job when the system allows it, so the starter exiting does not take the daemon with it.
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        command.creation_flags(
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
-        );
-    }
-    if command.spawn().is_err() {
-        // Some jobs refuse breakaway. Start again without that flag.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        }
-        if let Err(err) = command.spawn() {
+    // Do not use std::process::Command here. On Windows it lets the child inherit
+    // this process's stderr. That handle is often the pipe the caller is reading,
+    // so the caller waits until the daemon exits, and by then the pipe is gone.
+    match orchestre_win::spawn_detached(&exe, &args) {
+        Ok(pid) => eprintln!("daemon pid {pid}"),
+        Err(err) => {
             eprintln!("could not start the daemon ({err})");
             return 1;
         }
@@ -299,6 +310,12 @@ fn ensure_daemon(fake: bool) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     eprintln!("named pipe not ready (the daemon did not start)");
+    if let Some(path) = std::env::var_os("ORCHESTRE_SERVE_LOG")
+        && let Ok(text) = std::fs::read_to_string(path)
+        && !text.is_empty()
+    {
+        eprint!("{text}");
+    }
     1
 }
 

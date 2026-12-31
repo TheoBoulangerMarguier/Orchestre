@@ -4,6 +4,7 @@
 //! tested; that stand-in is not a security boundary.
 
 mod creds;
+mod daemon;
 mod dirs;
 mod fs;
 pub mod job;
@@ -15,6 +16,7 @@ pub mod spawn;
 pub use creds::{
     CredentialStore, FileCredentialStore, api_key_target, default_store, test_api_key_target,
 };
+pub use daemon::spawn_detached;
 pub use dirs::{Homes, default_homes};
 pub use fs::{
     FileIdentity, OpenKind, Opened, PathError, identity, is_reparse_point, open_nofollow,
