@@ -5,6 +5,7 @@ mod classify;
 mod clock;
 mod config;
 mod decode;
+mod git;
 mod hash;
 mod names;
 mod output;
@@ -22,6 +23,7 @@ pub use approval::{AnswerError, AskOutcome};
 pub use classify::{CommandClass, classify_command};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{Config, ConfigError};
+pub use git::{GitOutput, GitRequest, local_program_overrides as git_program_overrides};
 pub use output::{filter_command_output, store_command_output, summarize_command_output};
 pub use prompt::{Prefix, build_prefix, build_request, request_bytes};
 pub use provider::{
@@ -29,8 +31,8 @@ pub use provider::{
     text_reply, tool_reply,
 };
 pub use runtime::{
-    Engine, EngineConfig, ExitKind, HomesOverride, default_engine_homes, default_key_store,
-    load_api_key,
+    Engine, EngineConfig, ExitKind, GitStep, HomesOverride, default_engine_homes,
+    default_key_store, load_api_key,
 };
 pub use session::{LogError, SessionLog, delete_session, list_sessions, new_session_id};
 

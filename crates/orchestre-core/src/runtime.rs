@@ -17,6 +17,7 @@ use crate::approval::{
 };
 use crate::clock::Clock;
 use crate::config::{self, Config};
+use crate::git::{self, GitOutput, GitRequest};
 use crate::hash::sha256_hex;
 use crate::paths::Project;
 use crate::prices;
@@ -52,6 +53,13 @@ impl ExitKind {
 
 pub struct HomesOverride {
     pub homes: Homes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitStep {
+    Ran(GitOutput),
+    Denied,
+    Waiting { request_id: String },
 }
 
 type Restore = (Vec<String>, Vec<orchestre_protocol::KeptFile>, Vec<String>);
@@ -417,6 +425,57 @@ impl Engine {
             Decision::Allow => AskOutcome::Allowed,
             Decision::Deny => AskOutcome::Denied,
         })
+    }
+
+    /// Ask to run one git action. Eval mode denies it. A waiting request does
+    /// not run git. A session grant runs it at once. This does not add a tool.
+    pub fn request_git_action(
+        &mut self,
+        tool_use_id: &str,
+        request: GitRequest,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<GitStep, String> {
+        let url = match &request {
+            GitRequest::Commit { .. } => None,
+            GitRequest::Push { remote, .. }
+            | GitRequest::Fetch { remote }
+            | GitRequest::Pull { remote, .. } => {
+                Some(git::remote_url(&self.project.root, remote, &self.cancel)?)
+            }
+        };
+        let action = git::permission_action(&request, &self.project.root, url.as_deref())?;
+        match self.ask_approval(tool_use_id, action, emit)? {
+            AskOutcome::Denied => Ok(GitStep::Denied),
+            AskOutcome::Waiting { request_id } => Ok(GitStep::Waiting { request_id }),
+            AskOutcome::Allowed => {
+                let output = git::run_request(&self.project.root, &request, &self.cancel)?;
+                Ok(GitStep::Ran(output))
+            }
+        }
+    }
+
+    /// Run a git action whose approval was allowed. A denial or an open request
+    /// does not start git.
+    pub fn finish_git_action(&mut self, request_id: &str) -> Result<GitOutput, String> {
+        let mut allowed = false;
+        let mut action = None;
+        for envelope in self.log.events() {
+            match &envelope.event {
+                Event::PermissionRequest(request) if request.request_id == request_id => {
+                    action = Some(request.action.clone());
+                }
+                Event::PermissionDecision(decision) if decision.request_id == request_id => {
+                    allowed = decision.decision == Decision::Allow;
+                }
+                _ => {}
+            }
+        }
+        if !allowed {
+            return Err("git action is not approved".into());
+        }
+        let action = action.ok_or_else(|| "git approval is missing".to_string())?;
+        let request = git::request_from_action(&action)?;
+        git::run_request(&self.project.root, &request, &self.cancel)
     }
 
     pub fn send_message(
