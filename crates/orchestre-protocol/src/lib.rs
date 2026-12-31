@@ -10,9 +10,10 @@ mod live;
 
 pub use command::{Command, Decision, LimitKind, Overrides, Scope};
 pub use event::{
-    ActionKind, ContentBlock, Envelope, Event, FileChange, KeptFile, Limits, ModelFailed,
-    ModelRequest, ModelResponse, PermissionAction, PermissionDecision, PermissionRequest, Price,
-    SessionStarted, ToolResult, ToolStarted, ToolStatus, TurnEndReason, Usage,
+    ActionKind, BudgetRaised, Compacted, ContentBlock, Envelope, Event, FileChange, KeptFile,
+    Limits, ModelFailed, ModelRequest, ModelResponse, PermissionAction, PermissionDecision,
+    PermissionRequest, Price, SessionResumed, SessionStarted, ToolResult, ToolStarted, ToolStatus,
+    TurnEndReason, TurnEnded, TurnRejected, Usage, UserMessage,
 };
 pub use live::{ErrorCode, LiveEvent, SessionInfo, Status, UsageSnapshot};
 
