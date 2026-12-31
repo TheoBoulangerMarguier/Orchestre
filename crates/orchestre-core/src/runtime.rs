@@ -103,6 +103,7 @@ pub struct Engine {
     last_ok: Option<(String, String, String)>,
     ok_repeat: u32,
     patch_fails: std::collections::HashMap<String, u32>,
+    denied_calls: std::collections::HashMap<String, String>,
     running: bool,
     approvals: ApprovalBook,
     _workspace_lock: orchestre_win::FileLock,
@@ -220,6 +221,7 @@ impl Engine {
             last_ok: None,
             ok_repeat: 0,
             patch_fails: Default::default(),
+            denied_calls: Default::default(),
             running: false,
             approvals: ApprovalBook::default(),
             _workspace_lock: workspace_lock,
@@ -301,6 +303,7 @@ impl Engine {
             last_ok: None,
             ok_repeat: 0,
             patch_fails: Default::default(),
+            denied_calls: Default::default(),
             running: false,
             approvals,
             _workspace_lock: workspace_lock,
@@ -864,7 +867,15 @@ impl Engine {
                 status: Status::RunningTool { name: name.clone() },
             }));
             let started = Instant::now();
-            let output = if invalid {
+            let key = format!("{name}:{input}");
+            let output = if let Some(prev) = self.denied_calls.get(&key) {
+                crate::tools::ToolOutput {
+                    text: format!("{prev}\nthis call was denied earlier and was not run again"),
+                    status_ok: false,
+                    denied: true,
+                    file_change: None,
+                }
+            } else if invalid {
                 crate::tools::ToolOutput {
                     text: format!(
                         "error: bad_path: the tool input is not valid JSON: {input_json}"
@@ -924,6 +935,8 @@ impl Engine {
                     )?;
                     continue;
                 }
+                // A later failure of the same call is a new failure after the file changed.
+                self.last_fail = None;
             }
             let status = if output.status_ok {
                 ToolStatus::Ok
@@ -932,7 +945,11 @@ impl Engine {
             } else {
                 ToolStatus::Error
             };
-            let key = format!("{name}:{input}");
+            if output.denied {
+                self.denied_calls
+                    .entry(key.clone())
+                    .or_insert_with(|| output.text.clone());
+            }
             if output.status_ok {
                 self.invalid_in_a_row = 0;
                 if self
@@ -1217,6 +1234,7 @@ impl Engine {
 
     fn recompute(&mut self) {
         let events = self.log.events().to_vec();
+        let mut started = std::collections::HashMap::new();
         for env in events {
             match env.event {
                 Event::UserMessage(msg) => self.turn = self.turn.max(msg.turn),
@@ -1226,7 +1244,15 @@ impl Engine {
                     self.note_usage(&resp.usage);
                 }
                 Event::ModelFailed(fail) => self.spent += fail.usd,
-                Event::ToolStarted(_) => self.tool_calls += 1,
+                Event::ToolStarted(tool) => {
+                    self.tool_calls += 1;
+                    started.insert(tool.tool_use_id, format!("{}:{}", tool.name, tool.input));
+                }
+                Event::ToolResult(result) if result.status == ToolStatus::Denied => {
+                    if let Some(key) = started.get(&result.tool_use_id) {
+                        self.denied_calls.entry(key.clone()).or_insert(result.text);
+                    }
+                }
                 Event::BudgetRaised(b) => match b.limit {
                     LimitKind::SessionUsd => self.config.limits.session_usd = b.new,
                     LimitKind::ModelTurns => self.config.limits.model_turns = b.new as u64,
