@@ -1,0 +1,31 @@
+{
+  "snapshot_date": "2026-12-30",
+  "note": "Cached public tables copied from the research notes. They are advisory. They are not an Orchestre measurement.",
+  "tables": {
+    "context": [
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "GPT-3.5-Turbo", "task_family": "multi-document QA, position", "metric": "accuracy drop", "value": ">20% when relevant doc is in the middle", "caveat": "2023 models"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "17 long-context LMs", "task_family": "RULER average", "metric": "effective length vs claimed", "value": "about half fail the 32K threshold", "caveat": "2024 models"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "Gemini-1.5-Pro", "task_family": "RULER", "metric": "128K average / effective length", "value": "94.4 / >128K", "caveat": "2024 snapshot"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "GPT-4", "task_family": "RULER", "metric": "effective length", "value": "64K of claimed 128K", "caveat": "2024 snapshot"},
+      {"snapshot": "2026-12-30", "source_kind": "report", "independence": "independent", "model_or_system": "18 LLMs", "task_family": "Context Rot", "metric": "reliability vs length", "value": "degrades as length grows", "caveat": "not a coding agent"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "5 LLMs", "task_family": "math / QA / coding, perfect retrieval", "metric": "accuracy drop", "value": "13.9%-85%", "caveat": "length alone"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "26 models", "task_family": "ATLAS 128K to 1M", "metric": "mean relative decay", "value": "24.3%", "caveat": "paper, May 2026"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "30 models", "task_family": "LEAPS 8K to 128K", "metric": "max relative drop", "value": "up to 80%", "caveat": "recall vs state tracking"},
+      {"snapshot": "2026-12-30", "source_kind": "preprint", "independence": "unverified", "model_or_system": "4 frontier/small models", "task_family": "controlled retrieval to 150K", "metric": "length-driven drop", "value": "none measured", "caveat": "not peer reviewed; not agentic"},
+      {"snapshot": "2026-12-30", "source_kind": "official_docs", "independence": "vendor", "model_or_system": "Claude Code 1M models", "task_family": "auto-compact", "metric": "default window", "value": "~400K, trigger ~367K", "caveat": "product setting, not Orchestre"}
+    ],
+    "compaction": [
+      {"snapshot": "2026-12-30", "source_kind": "official_docs", "independence": "vendor", "model_or_system": "Claude Code compact", "task_family": "compaction", "metric": "cache behavior", "value": "warm compact reads prefix; cold compact reprocesses history", "caveat": "official mechanism"},
+      {"snapshot": "2026-12-30", "source_kind": "official_docs", "independence": "vendor", "model_or_system": "Anthropic agent traffic", "task_family": "cache", "metric": "cache hit rate", "value": "median 84%, top 10% >=94%", "caveat": "vendor-internal"},
+      {"snapshot": "2026-12-30", "source_kind": "secondary", "independence": "independent", "model_or_system": "Claude Code 2.1.289 / Opus", "task_family": "compaction", "metric": "warm vs cold compact at 136k", "value": "~$0.058 vs ~$0.53", "caveat": "one lab, list prices"},
+      {"snapshot": "2026-12-30", "source_kind": "issue", "independence": "unverified", "model_or_system": "Claude Code", "task_family": "compaction", "metric": "compact model", "value": "session model; no compactModel setting", "caveat": "not a measurement"}
+    ],
+    "search": [
+      {"snapshot": "2026-12-30", "source_kind": "vendor_blog", "independence": "vendor", "model_or_system": "Cursor agent, Nov 2025", "task_family": "search", "metric": "answer accuracy, semantic+grep vs grep", "value": "+12.5% average, range 6.5-23.5%", "caveat": "Cursor Context Bench not public; no baseline accuracy"},
+      {"snapshot": "2026-12-30", "source_kind": "vendor_blog", "independence": "vendor", "model_or_system": "Cursor A/B, Nov 2025", "task_family": "search", "metric": "code retention", "value": "+0.3% overall, +2.6% on 1,000+ files", "caveat": "vendor online test"},
+      {"snapshot": "2026-12-30", "source_kind": "staff_forum", "independence": "vendor_staff", "model_or_system": "Cursor, July 2026", "task_family": "search", "metric": "semantic path", "value": "no longer helping in a meaningful way", "caveat": "no published numbers"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "Codex, no retriever vs embeddings", "task_family": "BrowseComp-Plus", "metric": "accuracy", "value": "88.50 vs 84.00", "caveat": "QA, not repo edit"},
+      {"snapshot": "2026-12-30", "source_kind": "paper", "independence": "independent", "model_or_system": "Codex, no retriever vs BM25", "task_family": "BrowseComp-Plus", "metric": "accuracy", "value": "88.50 vs 78.50", "caveat": "QA, not repo edit"}
+    ]
+  }
+}

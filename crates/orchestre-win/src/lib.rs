@@ -28,7 +28,9 @@ pub use job::{Job, JobError, ProcessProbe};
 pub use lock::{FileLock, LockError, try_lock_exclusive};
 pub use names::{is_reserved_device, name_has_forbidden_chars, name_trailing_dot_or_space};
 pub use pipe::{PipeServer, PipeStream, listen_pipe, pipe_name, pipe_ready, serve_pipe};
-pub use spawn::{SpawnError, SpawnOutput, SpawnRequest, child_env, run_child};
+pub use spawn::{
+    HeldChild, SpawnError, SpawnOutput, SpawnRequest, child_env, mcp_frame, run_child, spawn_held,
+};
 
 /// True when this build uses the real Windows checks.
 pub const IS_WINDOWS: bool = cfg!(windows);

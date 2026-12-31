@@ -90,6 +90,20 @@ enum Commands {
     /// Fetch helper. Reads one JSON request and writes one JSON response.
     #[command(hide = true)]
     WebHelper,
+    /// Local MCP fixture for tests. Speaks stdio and needs no network.
+    #[command(hide = true)]
+    McpFixture,
+    /// Print the cached public benchmark tables.
+    Benchmarks,
+    /// Correlate existing session traces. Does not call a model.
+    Correlate {
+        #[arg(long)]
+        sessions: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.0)]
+        budget_usd: f64,
+        #[arg(long, default_value_t = 200)]
+        max_sessions: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -138,8 +152,42 @@ fn main() {
             fake,
         } => serve(stdio, ensure, fake),
         Commands::WebHelper => web_helper(),
+        Commands::McpFixture => mcp_fixture(),
+        Commands::Benchmarks => {
+            print!("{}", orchestre_core::cached_tables());
+            0
+        }
+        Commands::Correlate {
+            sessions,
+            budget_usd,
+            max_sessions,
+        } => correlate_cmd(sessions, budget_usd, max_sessions),
     };
     std::process::exit(code);
+}
+
+fn correlate_cmd(sessions: Option<PathBuf>, budget_usd: f64, max_sessions: usize) -> i32 {
+    let root = sessions.unwrap_or_else(|| orchestre_core::default_engine_homes().sessions_dir());
+    match orchestre_core::correlate(
+        &root,
+        &orchestre_core::CorrelateBudget {
+            usd: budget_usd,
+            max_sessions,
+        },
+    ) {
+        Ok(report) => {
+            print!("{}", report.render());
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn mcp_fixture() -> i32 {
+    orchestre_core::mcp_fixture_stdio()
 }
 
 fn web_helper() -> i32 {

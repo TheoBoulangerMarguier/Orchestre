@@ -18,4 +18,9 @@ Without a stored key the program stops and makes no network call. Tests use a fa
 
 A project folder may be a local Windows path, including the verbatim form `\\?\C:\...` that `canonicalize` returns. A UNC path such as `\\server\share` is refused.
 
-See `docs/protocol-changes.md` for the client protocol, `docs/ms1-spikes.md` for the spike decisions, `docs/ms7.md` for web fetch and app launch, and `AGENTS.md` for the check commands. Web tools and app launch stay off unless they are enabled at session start.
+See `docs/protocol-changes.md` for the client protocol, `docs/ms1-spikes.md` for the spike decisions, `docs/ms7.md` for web fetch and app launch, `docs/ms8.md` for MCP, the docs index, and the benchmarker, and `AGENTS.md` for the check commands. Web tools and app launch stay off unless they are enabled at session start.
+
+```text
+orchestre benchmarks
+orchestre correlate
+```
